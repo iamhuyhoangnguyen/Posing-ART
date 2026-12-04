@@ -31,6 +31,11 @@ import {
   QrCode,
   Maximize,
   Tag,
+  MoreHorizontal,
+  RotateCcw,
+  LayoutGrid,
+  Grid3x3,
+  ArrowUp,
 } from "lucide-react";
 import { CategoryItem, FilterStatus, PhotoRecord, PoseItem, SectionType } from "./types";
 import { INITIAL_DATA_KYYEU, INITIAL_DATA_CANHAN } from "./data/posesData";
@@ -65,7 +70,7 @@ import { getOrCreateCategoryShareToken } from "./services/categoryShareService";
 import { SectionCoverActionsMenu } from "./components/SectionCoverActionsMenu";
 import { googleLensSearchUrl } from "./utils/googleLens";
 import { isSeedPhotoUrl, withoutSeedCategoryCover, withoutSeedGalleryPhotos } from "./utils/seedGalleryPhotos";
-import { safeSetLocalStorage, STORAGE_QUOTA_WARNING_EVENT } from "./utils/safeStorage";
+import { safeGetLocalStorage, safeSetLocalStorage, STORAGE_QUOTA_WARNING_EVENT } from "./utils/safeStorage";
 import { matchesVietnameseQuery, normalizeVietnamese } from "./utils/vietnameseSearch";
 import {
   getStableGalleryItemKey,
@@ -99,6 +104,20 @@ const COVER_IMAGE_RECORD_PREFIX = "cover_image:";
 const RECENT_VIEW_KEY = "posing_recent_pose_views_v1";
 const HOME_SCROLL_HINT_KEY = "posing_home_scroll_hint_seen_v1";
 const LIBRARY_RENAMES_KEY = "posing_library_renames_v1";
+const GRID_COLS_STORAGE_KEY = "posing_grid_cols_v1";
+const DEAD_UNSPLASH_SECTION_COVER_PATTERN = /images\.unsplash\.com\/photo-(1523050854058|1534528741775)/;
+
+function isUsableCoverUrl(url: string | undefined): url is string {
+  return Boolean(url && !DEAD_UNSPLASH_SECTION_COVER_PATTERN.test(url) && !isSeedPhotoUrl(url));
+}
+
+function getCategoryFirstImageUrl(category: CategoryItem): string {
+  for (const image of category.images || []) {
+    if (image.imageUrl) return image.imageUrl;
+    if (image.photoId) return serverUrl(`/api/cloud/photo/${encodeURIComponent(image.photoId)}/image`);
+  }
+  return "";
+}
 
 type LibraryRename = { id: string; kind: "libraryRename"; targetKind: "section" | "category" | "pose"; section: "kyyeu" | "canhan"; categoryId?: string; poseId?: string; label: string };
 
@@ -237,18 +256,15 @@ function MainApp() {
 
   // Section Cover Photos (Home Screen Cards)
   const [kyyeuCover, setKyyeuCover] = useState<string>(() => {
-    return (
-      localStorage.getItem("cover-section-kyyeu") ||
-      "https://images.unsplash.com/photo-1523050854058-8df90110c9f1?auto=format&fit=crop&w=800&q=80"
-    );
+    const saved = localStorage.getItem("cover-section-kyyeu") || "";
+    return isUsableCoverUrl(saved) ? saved : "";
   });
 
   const [canhanCover, setCanhanCover] = useState<string>(() => {
-    return (
-      localStorage.getItem("cover-section-canhan") ||
-      "https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=800&q=80"
-    );
+    const saved = localStorage.getItem("cover-section-canhan") || "";
+    return isUsableCoverUrl(saved) ? saved : "";
   });
+  const [isInitialCloudSyncing, setIsInitialCloudSyncing] = useState(true);
 
   // Category data with localStorage persistence (Filter out male category)
   const [kyyeuData, setKyyeuData] = useState<CategoryItem[]>(() => {
@@ -331,6 +347,12 @@ function MainApp() {
   const [isCreatingShotlistQr, setIsCreatingShotlistQr] = useState(false);
   const [galleryFilter, setGalleryFilter] = useState<"all" | "shotlist" | "uncaptured" | "captured">("all");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [showTagFilterBar, setShowTagFilterBar] = useState(false);
+  const [showShotlistActionsMenu, setShowShotlistActionsMenu] = useState(false);
+  const [gridCols, setGridCols] = useState<2 | 3>(() =>
+    safeGetLocalStorage(GRID_COLS_STORAGE_KEY) === "3" ? 3 : 2,
+  );
+  const [showScrollQuickActions, setShowScrollQuickActions] = useState(false);
   const [cloudPhotoMetadataMap, setCloudPhotoMetadataMap] = useState<
     Record<string, { tags: string[]; cuePrompt: string }>
   >({});
@@ -666,7 +688,7 @@ function MainApp() {
     // Auto-sync with Cloud Drive:
     // Ensures any device that opens the app gets all photos uploaded by collaborators!
     lastSyncAttemptRef.current = Date.now();
-    import("./utils/cloudSync").then(async ({ performCloudSync, getCloudStatus }) => {
+    const initialCloudSync = import("./utils/cloudSync").then(async ({ performCloudSync, getCloudStatus }) => {
       await performCloudSync();
       const status = await getCloudStatus();
       if (status.connected && typeof status.updatedAt === "number") {
@@ -674,8 +696,12 @@ function MainApp() {
       }
     }).then(() => {
       refreshPhotoCounts();
+    }).catch((error) => {
+      console.warn("Initial cloud sync failed:", error);
     });
-    void performFullSync();
+    void Promise.allSettled([initialCloudSync, performFullSync()]).finally(() => {
+      setIsInitialCloudSyncing(false);
+    });
 
     const refreshSyncedProgress = () => {
       applySyncedCoverImages();
@@ -769,6 +795,49 @@ function MainApp() {
       totalPhotos,
     };
   }, [kyyeuData, canhanData, photoCounts]);
+
+  const effectiveKyyeuCover = useMemo(() => {
+    if (isUsableCoverUrl(kyyeuCover)) return kyyeuCover;
+    for (const category of kyyeuData) {
+      if (isUsableCoverUrl(category.coverImage)) return category.coverImage;
+      const firstUrl = getCategoryFirstImageUrl(category);
+      if (firstUrl) return firstUrl;
+    }
+    return "";
+  }, [kyyeuCover, kyyeuData]);
+
+  const effectiveCanhanCover = useMemo(() => {
+    if (isUsableCoverUrl(canhanCover)) return canhanCover;
+    for (const category of canhanData) {
+      if (isUsableCoverUrl(category.coverImage)) return category.coverImage;
+      const firstUrl = getCategoryFirstImageUrl(category);
+      if (firstUrl) return firstUrl;
+    }
+    return "";
+  }, [canhanCover, canhanData]);
+
+  const toggleGridCols = () => {
+    setGridCols((prev) => {
+      const next: 2 | 3 = prev === 2 ? 3 : 2;
+      safeSetLocalStorage(GRID_COLS_STORAGE_KEY, String(next));
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!isCategoryDetailOpen || (currentSection !== "kyyeu" && currentSection !== "canhan")) {
+      setShowScrollQuickActions(false);
+      return;
+    }
+    const handleScroll = () => {
+      setShowScrollQuickActions(window.scrollY > 300);
+    };
+    handleScroll();
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", handleScroll);
+    };
+  }, [isCategoryDetailOpen, currentSection]);
 
   // Current active categories and poses
   const currentCategories = currentSection === "kyyeu" ? kyyeuData : canhanData;
@@ -1912,52 +1981,98 @@ function MainApp() {
             {allGalleryViewerItems.length > 0 && (
               <div className="space-y-1.5">
                 {activeShotlistSession && (
-                  <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-zinc-200/80 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
-                    <select
-                      aria-label="Chọn buổi chụp Shotlist"
-                      value={activeShotlistSession.id}
-                      onChange={(event) => handleSwitchShotlistSession(event.target.value)}
-                      className="min-w-0 max-w-[170px] flex-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-bold text-zinc-800 outline-none focus:border-amber-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
-                    >
-                      {shotlistSessions.map((session) => (
-                        <option key={session.id} value={session.id}>
-                          {session.name}{session.shootDate ? ` (${session.shootDate})` : ""}
-                        </option>
-                      ))}
-                    </select>
-                    <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-extrabold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                      {activeShotlistSession.itemKeys.length > 0
-                        ? `Đã chụp ${activeSessionShotlistCapturedCount}/${activeShotlistSession.itemKeys.length}`
-                        : `Đã chụp ${capturedKeys.size}`}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleCreateShotlistSession}
-                      className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-bold text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-                    >
-                      <Plus className="h-3 w-3" />
-                      <span>Buổi mới</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isCreatingShotlistQr}
-                      onClick={() => void handleShareActiveShotlistQr()}
-                      title="Tạo mã QR chia sẻ Shotlist buổi chụp này cho khách/mẫu"
-                      className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1 text-[11px] font-extrabold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
-                    >
-                      <QrCode className="h-3 w-3" />
-                      <span>{isCreatingShotlistQr ? "Đang tạo..." : "QR Khách"}</span>
-                    </button>
-                    {shotlistSessions.length > 1 && (
+                  <div className="rounded-2xl border border-zinc-200/80 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label="Chọn buổi chụp Shotlist"
+                        value={activeShotlistSession.id}
+                        onChange={(event) => handleSwitchShotlistSession(event.target.value)}
+                        className="min-w-0 flex-1 truncate rounded-xl border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-bold text-zinc-800 outline-none focus:border-amber-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                      >
+                        {shotlistSessions.map((session) => (
+                          <option key={session.id} value={session.id}>
+                            {session.name}{session.shootDate ? ` (${session.shootDate})` : ""}
+                          </option>
+                        ))}
+                      </select>
+                      <span
+                        title={
+                          activeShotlistSession.itemKeys.length > 0
+                            ? `Đã chụp ${activeSessionShotlistCapturedCount}/${activeShotlistSession.itemKeys.length} dáng trong Shotlist`
+                            : `Đã chụp ${capturedKeys.size} dáng`
+                        }
+                        className="shrink-0 whitespace-nowrap rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-extrabold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                      >
+                        {activeShotlistSession.itemKeys.length > 0
+                          ? `${activeSessionShotlistCapturedCount}/${activeShotlistSession.itemKeys.length}`
+                          : `✓ ${capturedKeys.size}`}
+                      </span>
                       <button
                         type="button"
-                        onClick={handleDeleteActiveShotlistSession}
-                        title="Xóa buổi chụp đang chọn"
-                        aria-label="Xóa buổi chụp đang chọn"
-                        className="rounded-xl p-1 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
+                        disabled={isCreatingShotlistQr}
+                        onClick={() => void handleShareActiveShotlistQr()}
+                        title="Tạo mã QR chia sẻ Shotlist buổi chụp này cho khách/mẫu"
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl bg-amber-500 px-2.5 py-1 text-[11px] font-extrabold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <QrCode className="h-3 w-3" />
+                        <span>{isCreatingShotlistQr ? "Đang tạo..." : "QR Khách"}</span>
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowShotlistActionsMenu((open) => !open)}
+                        aria-expanded={showShotlistActionsMenu}
+                        aria-label="Quản lý buổi chụp Shotlist"
+                        title="Quản lý buổi chụp"
+                        className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border transition-colors ${
+                          showShotlistActionsMenu
+                            ? "border-amber-400 bg-amber-50 text-amber-700 dark:border-amber-500/60 dark:bg-amber-950/40 dark:text-amber-300"
+                            : "border-zinc-200 bg-zinc-50 text-zinc-600 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                        }`}
+                      >
+                        <MoreHorizontal className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+
+                    {showShotlistActionsMenu && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-zinc-100 pt-1.5 dark:border-zinc-800">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowShotlistActionsMenu(false);
+                            handleCreateShotlistSession();
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-bold text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>Buổi mới</span>
+                        </button>
+                        {capturedKeys.size > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowShotlistActionsMenu(false);
+                              handleResetCapturedOnly();
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            <span>Reset buổi chụp</span>
+                          </button>
+                        )}
+                        {shotlistSessions.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowShotlistActionsMenu(false);
+                              handleDeleteActiveShotlistSession();
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-bold text-rose-600 hover:border-rose-300 hover:bg-rose-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-rose-300 dark:hover:bg-rose-950/50"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Xóa buổi</span>
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
@@ -1982,58 +2097,81 @@ function MainApp() {
                       {tab.label}
                     </button>
                   ))}
-                  {capturedKeys.size > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleResetCapturedOnly}
-                      className="ml-auto shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
-                    >
-                      Reset buổi chụp
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowTagFilterBar((open) => !open)}
+                    aria-expanded={showTagFilterBar || selectedTags.length > 0}
+                    aria-label="Lọc theo Smart Tag"
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                      selectedTags.length > 0
+                        ? "bg-amber-500 text-zinc-950 shadow-2xs"
+                        : showTagFilterBar
+                        ? "border border-amber-400 bg-amber-50 text-amber-700 dark:border-amber-500/60 dark:bg-amber-950/40 dark:text-amber-300"
+                        : "border border-zinc-200 bg-white text-zinc-600 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                    }`}
+                  >
+                    <Tag className="h-3 w-3" />
+                    <span>{selectedTags.length > 0 ? `Tag (${selectedTags.length})` : "Tag"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={toggleGridCols}
+                    title="Đổi lưới 2/3 cột"
+                    aria-label="Đổi lưới 2/3 cột"
+                    aria-pressed={gridCols === 3}
+                    className="ml-auto inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-zinc-200 bg-white text-zinc-600 transition-colors hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                  >
+                    {gridCols === 3 ? (
+                      <Grid3x3 className="h-3.5 w-3.5 text-amber-500" />
+                    ) : (
+                      <LayoutGrid className="h-3.5 w-3.5" />
+                    )}
+                  </button>
                 </div>
 
-                {/* Smart Tags horizontal chip filter bar */}
-                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-                  <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
-                    <Tag className="h-3 w-3 text-amber-500" />
-                    <span>Tag:</span>
-                  </span>
-                  {selectedTags.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedTags([])}
-                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300"
-                    >
-                      <X className="h-3 w-3" />
-                      <span>Xóa ({selectedTags.length})</span>
-                    </button>
-                  )}
-                  {ALL_POSE_TAGS.map((tag) => {
-                    const active = selectedTags.includes(tag.id);
-                    return (
+                {/* Collapsible Smart Tags horizontal chip filter bar */}
+                {(showTagFilterBar || selectedTags.length > 0) && (
+                  <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                      <Tag className="h-3 w-3 text-amber-500" />
+                      <span>Tag:</span>
+                    </span>
+                    {selectedTags.length > 0 && (
                       <button
-                        key={tag.id}
                         type="button"
-                        onClick={() =>
-                          setSelectedTags((prev) =>
-                            prev.includes(tag.id)
-                              ? prev.filter((id) => id !== tag.id)
-                              : [...prev, tag.id],
-                          )
-                        }
-                        aria-pressed={active}
-                        className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
-                          active
-                            ? "bg-amber-500 text-zinc-950 shadow-2xs"
-                            : "border border-zinc-200 bg-white text-zinc-600 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
-                        }`}
+                        onClick={() => setSelectedTags([])}
+                        className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300"
                       >
-                        {tag.label}
+                        <X className="h-3 w-3" />
+                        <span>Xóa ({selectedTags.length})</span>
                       </button>
-                    );
-                  })}
-                </div>
+                    )}
+                    {ALL_POSE_TAGS.map((tag) => {
+                      const active = selectedTags.includes(tag.id);
+                      return (
+                        <button
+                          key={tag.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedTags((prev) =>
+                              prev.includes(tag.id)
+                                ? prev.filter((id) => id !== tag.id)
+                                : [...prev, tag.id],
+                            )
+                          }
+                          aria-pressed={active}
+                          className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
+                            active
+                              ? "bg-amber-500 text-zinc-950 shadow-2xs"
+                              : "border border-zinc-200 bg-white text-zinc-600 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                          }`}
+                        >
+                          {tag.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -2096,10 +2234,15 @@ function MainApp() {
                 className="group relative h-60 sm:h-72 rounded-3xl overflow-hidden cursor-pointer shadow-md hover:shadow-2xl border border-zinc-200/80 dark:border-zinc-800 card-hover-glow"
               >
                 <OfflineImage
-                  src={kyyeuCover}
+                  src={effectiveKyyeuCover}
                   alt="Kỷ yếu"
                   className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                   wrapperClassName="absolute inset-0"
+                  fallback={
+                    <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-amber-950/90 via-zinc-900 to-zinc-950">
+                      <Camera className="h-12 w-12 text-white/15" />
+                    </div>
+                  }
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
 
@@ -2110,13 +2253,13 @@ function MainApp() {
                     sectionKey: "kyyeu",
                     title: "Ảnh Đại Diện: KỶ YẾU",
                     subtitle: "Thay đổi ảnh bìa hiển thị ngoài trang chủ",
-                    currentImage: kyyeuCover,
+                    currentImage: effectiveKyyeuCover,
                   })}
                   onRename={isAdminSessionVerified ? () => promptRenameSection("kyyeu") : undefined}
                 />
 
                 <div className="absolute top-4 right-4 bg-black/40 backdrop-blur-md text-white text-xs font-bold px-3 py-1 rounded-full border border-white/20">
-                  {stats.kyyeuTotal} ảnh
+                  {stats.kyyeuTotal === 0 && isInitialCloudSyncing ? "Đang tải..." : `${stats.kyyeuTotal} ảnh`}
                 </div>
 
                 <div className="absolute bottom-0 left-0 right-0 p-5 text-white flex items-end justify-between">
@@ -2155,10 +2298,15 @@ function MainApp() {
                 className="group relative h-60 sm:h-72 rounded-3xl overflow-hidden cursor-pointer shadow-md hover:shadow-2xl border border-zinc-200/80 dark:border-zinc-800 card-hover-glow"
               >
                 <OfflineImage
-                  src={canhanCover}
+                  src={effectiveCanhanCover}
                   alt="Cá nhân"
                   className="absolute inset-0 w-full h-full object-cover transition-transform duration-700 group-hover:scale-105"
                   wrapperClassName="absolute inset-0"
+                  fallback={
+                    <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-emerald-950/90 via-zinc-900 to-zinc-950">
+                      <Camera className="h-12 w-12 text-white/15" />
+                    </div>
+                  }
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
 
@@ -2169,13 +2317,13 @@ function MainApp() {
                     sectionKey: "canhan",
                     title: "Ảnh Đại Diện: CONCEPT CÁ NHÂN",
                     subtitle: "Thay đổi ảnh bìa hiển thị ngoài trang chủ",
-                    currentImage: canhanCover,
+                    currentImage: effectiveCanhanCover,
                   })}
                   onRename={isAdminSessionVerified ? () => promptRenameSection("canhan") : undefined}
                 />
 
                 <div className="absolute top-4 right-4 bg-black/40 backdrop-blur-md text-white text-xs font-bold px-3 py-1 rounded-full border border-white/20">
-                  {stats.canhanTotal} ảnh
+                  {stats.canhanTotal === 0 && isInitialCloudSyncing ? "Đang tải..." : `${stats.canhanTotal} ảnh`}
                 </div>
 
                 <div className="absolute bottom-0 left-0 right-0 p-5 text-white flex items-end justify-between">
@@ -2414,6 +2562,7 @@ function MainApp() {
                       <CategoryImageCard
                         key={cat.id || idx}
                         category={cat}
+                        coverImage={cat.coverImage || getCategoryFirstImageUrl(cat)}
                         galleryImageCount={photoCounts[categoryGalleryKey("canhan", cat.id)] || 0}
                         offlineReadyCount={photoCounts[categoryGalleryKey("canhan", cat.id)] || 0}
                         isActive={isActive}
@@ -2465,6 +2614,7 @@ function MainApp() {
                     <CategoryImageCard
                       key={cat.id || idx}
                       category={cat}
+                      coverImage={cat.coverImage || getCategoryFirstImageUrl(cat)}
                       galleryImageCount={photoCounts[categoryGalleryKey("kyyeu", cat.id)] || 0}
                       offlineReadyCount={photoCounts[categoryGalleryKey("kyyeu", cat.id)] || 0}
                       isActive={isActive}
@@ -2498,7 +2648,13 @@ function MainApp() {
 
             {/* Flat category photo gallery */}
             {isCategoryDetailOpen && galleryViewerItems.length > 0 ? (
-              <div className="grid grid-cols-2 gap-3 pt-1">
+              <div
+                className={`grid pt-1 ${
+                  gridCols === 3
+                    ? "grid-cols-3 gap-2 sm:grid-cols-3 lg:grid-cols-4"
+                    : "grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4"
+                }`}
+              >
                 {galleryViewerItems.map((item, index) => (
                   <GalleryImageCard
                     key={item.key}
@@ -2583,8 +2739,34 @@ function MainApp() {
         </motion.div>
       )}
 
-      {/* Floating Action Button (AI Assistant) */}
-      <div className="fixed bottom-5 right-5 z-30 flex flex-col gap-2">
+      {/* Floating Action Buttons (Scroll quick actions + AI Assistant) */}
+      <div className="fixed right-3 bottom-5 z-30 flex flex-col items-center gap-2">
+        {isCategoryDetailOpen &&
+          showScrollQuickActions &&
+          (currentSection === "kyyeu" || currentSection === "canhan") && (
+            <>
+              {galleryViewerItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openRandomGalleryImage}
+                  aria-label="Quay dáng ngẫu nhiên"
+                  title="Quay dáng ngẫu nhiên"
+                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-amber-300/60 bg-amber-500 text-zinc-950 shadow-lg active:scale-95 transition-all hover:bg-amber-400"
+                >
+                  <Dices className="h-4 w-4" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+                aria-label="Lên đầu danh mục"
+                title="Lên đầu danh mục"
+                className="flex h-10 w-10 items-center justify-center rounded-xl border border-zinc-200/80 bg-white/95 text-zinc-800 shadow-lg backdrop-blur-md active:scale-95 transition-all hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-900/95 dark:text-zinc-100"
+              >
+                <ArrowUp className="h-4 w-4" />
+              </button>
+            </>
+          )}
         <button
           onClick={() => setActiveAdvisorModal({ pose: null, categoryName: "Tự do" })}
           title="AI Cố Vấn Dáng (Gemini 3.1 Pro)"

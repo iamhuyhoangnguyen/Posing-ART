@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 
 interface OfflineImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   wrapperClassName?: string;
+  fallback?: React.ReactNode;
 }
 
 /** Remote photo that keeps a clear placeholder when it has not been cached offline. */
@@ -11,6 +12,7 @@ export const OfflineImage: React.FC<OfflineImageProps> = ({
   alt = "",
   src,
   decoding = "async",
+  fallback,
   ...imageProps
 }) => {
   const [failed, setFailed] = useState(false);
@@ -56,11 +58,13 @@ export const OfflineImage: React.FC<OfflineImageProps> = ({
         />
       )}
       {(failed || !src) && (
-        <div className="absolute inset-0 flex items-center justify-center bg-zinc-100 px-3 text-center dark:bg-zinc-800">
-          <span className="rounded-xl bg-black/60 px-3 py-2 text-[11px] font-semibold leading-snug text-white">
-            {offline ? "Cần kết nối mạng để tải ảnh này" : "Không thể tải ảnh này"}
-          </span>
-        </div>
+        fallback ?? (
+          <div className="absolute inset-0 flex items-center justify-center bg-zinc-100 px-3 text-center dark:bg-zinc-800">
+            <span className="rounded-xl bg-black/60 px-3 py-2 text-[11px] font-semibold leading-snug text-white">
+              {offline ? "Cần kết nối mạng để tải ảnh này" : "Không thể tải ảnh này"}
+            </span>
+          </div>
+        )
       )}
     </div>
   );

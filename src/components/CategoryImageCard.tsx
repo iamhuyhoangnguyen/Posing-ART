@@ -6,6 +6,7 @@ import { AdminItemActionsMenu } from "./AdminItemActionsMenu";
 
 interface CategoryImageCardProps {
   category: CategoryItem;
+  coverImage?: string;
   galleryImageCount?: number;
   offlineReadyCount?: number;
   isActive: boolean;
@@ -21,6 +22,7 @@ interface CategoryImageCardProps {
 /** Shared image-backed category selector used by both Kỷ Yếu and Concept. */
 export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
   category,
+  coverImage,
   galleryImageCount = 0,
   offlineReadyCount,
   isActive,
@@ -38,6 +40,12 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
   const offlineCount = offlineReadyCount ?? galleryImageCount;
   const offlineTarget = Math.max(cloudPhotoCount, offlineCount);
   const isOfflineComplete = offlineTarget > 0 && offlineCount >= offlineTarget;
+  const resolvedCoverImage = coverImage || category.coverImage || category.images?.find((img) => img.imageUrl)?.imageUrl || "";
+  const placeholderFallback = (
+    <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-zinc-200 to-zinc-300 dark:from-zinc-800 dark:to-zinc-950">
+      <ImageIcon className="h-9 w-9 text-zinc-400/70" />
+    </div>
+  );
   return (
   <div className="relative">
   <button
@@ -50,18 +58,17 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
         : "border-zinc-200 dark:border-zinc-800 opacity-95 hover:opacity-100 hover:shadow-md"
     }`}
   >
-    {category.coverImage ? (
+    {resolvedCoverImage ? (
       <OfflineImage
-        src={category.coverImage}
+        src={resolvedCoverImage}
         alt={category.label}
         loading="lazy"
         className="absolute inset-0 w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
         wrapperClassName="absolute inset-0"
+        fallback={placeholderFallback}
       />
     ) : (
-      <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-zinc-200 to-zinc-300 dark:from-zinc-800 dark:to-zinc-950">
-        <ImageIcon className="h-9 w-9 text-zinc-400/70" />
-      </div>
+      placeholderFallback
     )}
     <div
       className={`absolute inset-0 transition-colors ${

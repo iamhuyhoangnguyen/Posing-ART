@@ -96,7 +96,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white dark:bg-zinc-900 w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden border border-zinc-200 dark:border-zinc-800 animate-slideUp">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="backup-modal-title"
+        className="bg-white dark:bg-zinc-900 w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl max-h-[92vh] flex flex-col shadow-2xl overflow-hidden border border-zinc-200 dark:border-zinc-800 animate-slideUp"
+      >
         {/* Header */}
         <div className="p-4 sm:p-5 border-b border-zinc-100 dark:border-zinc-800 flex items-center justify-between sticky top-0 bg-white/95 dark:bg-zinc-900/95 backdrop-blur-md z-10">
           <div className="flex items-center gap-2">
@@ -104,7 +109,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({
               <FolderArchive className="w-4 h-4 text-amber-500" />
             </div>
             <div>
-              <h2 className="text-base font-bold text-zinc-900 dark:text-zinc-50">
+              <h2 id="backup-modal-title" className="text-base font-bold text-zinc-900 dark:text-zinc-50">
                 Sao Lưu & Quản Lý Dữ Liệu
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -114,7 +119,9 @@ export const BackupModal: React.FC<BackupModalProps> = ({
           </div>
 
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Đóng cửa sổ sao lưu"
             className="p-2 rounded-full text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
           >
             <X className="w-5 h-5" />

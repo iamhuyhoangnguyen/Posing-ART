@@ -593,7 +593,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
 
           {/* Compact Cue Prompt preview strip in Lightbox when drawer is closed */}
           {!showMetadataDrawer && currentCuePrompt && (
-            <div className="w-full max-w-xl rounded-xl border border-amber-400/30 bg-black/75 px-3 py-1.5 text-center text-xs font-semibold text-amber-100 backdrop-blur-md">
+            <div className="w-full max-w-xl rounded-xl border border-amber-400/40 bg-zinc-950/95 px-3 py-1.5 text-center text-xs font-semibold text-amber-100 shadow-2xl backdrop-blur-md">
               “{currentCuePrompt}”
             </div>
           )}
@@ -606,7 +606,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
                 setShowCueControls(true);
                 onSetCueCardOpen(true);
               }}
-              className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border border-white/15 bg-black/70 px-2.5 text-[11px] font-bold text-white backdrop-blur-md hover:bg-white/15"
+              className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border border-white/20 bg-zinc-950/95 px-2.5 text-[11px] font-bold text-white shadow-2xl backdrop-blur-md hover:bg-white/15"
             >
               <Maximize className="h-3.5 w-3.5" />
               <span>Cue card</span>
@@ -614,7 +614,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
             <button
               type="button"
               onClick={() => setIsGhostCameraOpen(true)}
-              className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border border-white/15 bg-black/70 px-2.5 text-[11px] font-bold text-white backdrop-blur-md hover:bg-white/15"
+              className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border border-white/20 bg-zinc-950/95 px-2.5 text-[11px] font-bold text-white shadow-2xl backdrop-blur-md hover:bg-white/15"
             >
               <Camera className="h-3.5 w-3.5" />
               <span>Soi camera</span>
@@ -624,10 +624,10 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
                 type="button"
                 onClick={() => setShowMetadataDrawer((open) => !open)}
                 aria-expanded={showMetadataDrawer}
-                className={`inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border px-2.5 text-[11px] font-bold backdrop-blur-md transition-colors ${
+                className={`inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border px-2.5 text-[11px] font-bold shadow-2xl backdrop-blur-md transition-colors ${
                   showMetadataDrawer || currentTags.length > 0 || currentCuePrompt
-                    ? "border-amber-400/70 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30"
-                    : "border-white/15 bg-black/70 text-white hover:bg-white/15"
+                    ? "border-amber-400/70 bg-zinc-950/95 text-amber-200 hover:bg-amber-500/30"
+                    : "border-white/20 bg-zinc-950/95 text-white hover:bg-white/15"
                 }`}
               >
                 <Tag className="h-3.5 w-3.5" />
@@ -643,7 +643,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
                 rel="noopener noreferrer"
                 title="Tìm ảnh tương tự trên toàn web bằng Google Lens"
                 aria-label="Tìm ảnh tương tự trên toàn web bằng Google Lens"
-                className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border border-white/15 bg-black/70 px-2.5 text-[11px] font-bold text-white backdrop-blur-md hover:bg-white/15"
+                className="inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border border-white/20 bg-zinc-950/95 px-2.5 text-[11px] font-bold text-white shadow-2xl backdrop-blur-md hover:bg-white/15"
               >
                 <ScanSearch className="h-3.5 w-3.5" />
                 <span>Tìm tương tự</span>
@@ -662,7 +662,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
           </div>
 
           {/* Primary 1-hand thumb bar */}
-          <div className="grid w-full max-w-xl grid-cols-7 gap-1 rounded-2xl border border-white/15 bg-black/80 p-1.5 shadow-xl backdrop-blur-md">
+          <div className="grid w-full max-w-xl grid-cols-7 gap-1 rounded-2xl border border-white/20 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-md">
             <button
               type="button"
               disabled={items.length < 2}
@@ -803,7 +803,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
               onTouchEnd={(event) => event.stopPropagation()}
             >
               {currentCuePrompt && showCuePromptOverlay && (
-                <div className="w-full max-w-md rounded-2xl border border-amber-400/35 bg-black/80 px-3.5 py-2 text-center text-xs sm:text-sm font-bold leading-snug text-amber-100 shadow-2xl backdrop-blur-md">
+                <div className="w-full max-w-md rounded-2xl border border-amber-400/40 bg-zinc-950/95 px-3.5 py-2 text-center text-xs sm:text-sm font-bold leading-snug text-amber-100 shadow-2xl backdrop-blur-md">
                   “{currentCuePrompt}”
                 </div>
               )}
@@ -812,7 +812,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
                 <div
                   className={`grid w-full max-w-md ${
                     currentCuePrompt ? "grid-cols-6" : "grid-cols-5"
-                  } gap-1 rounded-2xl border border-white/20 bg-black/80 p-1.5 shadow-2xl backdrop-blur-md`}
+                  } gap-1 rounded-2xl border border-white/20 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-md`}
                 >
                   <button
                     type="button"
