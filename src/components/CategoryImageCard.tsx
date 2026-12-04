@@ -7,6 +7,7 @@ import { AdminItemActionsMenu } from "./AdminItemActionsMenu";
 interface CategoryImageCardProps {
   category: CategoryItem;
   galleryImageCount?: number;
+  offlineReadyCount?: number;
   isActive: boolean;
   onSelect: () => void;
   isAdmin?: boolean;
@@ -21,6 +22,7 @@ interface CategoryImageCardProps {
 export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
   category,
   galleryImageCount = 0,
+  offlineReadyCount,
   isActive,
   onSelect,
   isAdmin = false,
@@ -29,7 +31,14 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
   onChangeCover,
   onShare,
   onDownload,
-}) => (
+}) => {
+  const staticImageCount = category.images?.filter((image) => !image.photoId).length || 0;
+  const cloudPhotoCount = category.images?.filter((image) => Boolean(image.photoId)).length || 0;
+  const totalCategoryImages = staticImageCount + Math.max(cloudPhotoCount, galleryImageCount);
+  const offlineCount = offlineReadyCount ?? galleryImageCount;
+  const offlineTarget = Math.max(cloudPhotoCount, offlineCount);
+  const isOfflineComplete = offlineTarget > 0 && offlineCount >= offlineTarget;
+  return (
   <div className="relative">
   <button
     type="button"
@@ -62,8 +71,22 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
       }`}
     />
 
-    <div className="absolute top-2.5 right-2.5 px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md text-[11px] font-bold text-white border border-white/15">
-      {(category.images?.filter((image) => !image.photoId).length || 0) + galleryImageCount} ảnh
+    <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+      {offlineTarget > 0 && (
+        <span
+          className={`px-2 py-1 rounded-full backdrop-blur-md text-[10px] font-bold border ${
+            isOfflineComplete
+              ? "bg-emerald-600/80 text-white border-emerald-300/30"
+              : "bg-black/60 text-amber-200 border-white/15"
+          }`}
+          title={isOfflineComplete ? "Đã lưu đủ ảnh offline trên thiết bị" : `Đã lưu offline ${Math.min(offlineCount, offlineTarget)}/${offlineTarget} ảnh`}
+        >
+          {isOfflineComplete ? "✓ Offline" : `Offline ${Math.min(offlineCount, offlineTarget)}/${offlineTarget}`}
+        </span>
+      )}
+      <span className="px-2.5 py-1 rounded-full bg-black/60 backdrop-blur-md text-[11px] font-bold text-white border border-white/15">
+        {totalCategoryImages} ảnh
+      </span>
     </div>
     <div className="absolute bottom-3 left-3 right-3 text-white">
       <div className={`text-sm sm:text-base font-extrabold leading-tight ${isActive ? "text-amber-300" : "text-white"}`}>
@@ -78,4 +101,5 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
     <AdminItemActionsMenu label={category.label} onDelete={onDelete} onRename={onRename} onChangeCover={onChangeCover} onShare={onShare} onDownload={onDownload} />
   )}
   </div>
-);
+  );
+};

@@ -72,11 +72,29 @@ export const PoseModal: React.FC<PoseModalProps> = ({
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const fileDragDepth = useRef(0);
   const photosWithUrls = useMemo(
-    () => photos.map((photo) => ({ photo, url: URL.createObjectURL(photo.blob) })),
+    () => photos.map((photo) => ({ photo, url: URL.createObjectURL(photo.thumbBlob || photo.blob) })),
     [photos],
   );
 
   useEffect(() => () => photosWithUrls.forEach(({ url }) => URL.revokeObjectURL(url)), [photosWithUrls]);
+
+  const [lightboxFullUrl, setLightboxFullUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (lightboxPhotoIndex === null) {
+      setLightboxFullUrl(null);
+      return;
+    }
+    const target = photos[lightboxPhotoIndex];
+    if (!target?.blob) {
+      setLightboxFullUrl(null);
+      return;
+    }
+    const fullUrl = URL.createObjectURL(target.blob);
+    setLightboxFullUrl(fullUrl);
+    return () => {
+      URL.revokeObjectURL(fullUrl);
+    };
+  }, [lightboxPhotoIndex, photos]);
 
   useEffect(() => {
     setCurrentUser(getCurrentUser());
@@ -547,6 +565,8 @@ export const PoseModal: React.FC<PoseModalProps> = ({
                     <img
                       src={imgUrl}
                       alt={isCategoryGallery ? "Ảnh trong danh mục" : "Ảnh tham khảo"}
+                      loading="lazy"
+                      decoding="async"
                       className="h-full w-full rounded-2xl object-cover transition-transform group-hover:scale-105"
                     />
                     {p.cloudId && (
@@ -681,7 +701,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
 
           <motion.img
             key={lightboxPhotoIndex}
-            src={photosWithUrls[lightboxPhotoIndex].url}
+            src={lightboxFullUrl || photosWithUrls[lightboxPhotoIndex].url}
             alt="Phóng to"
             className="max-w-full max-h-[78vh] object-contain rounded-xl shadow-2xl"
             initial={{ opacity: 0, scale: 0.985, x: 10 }}

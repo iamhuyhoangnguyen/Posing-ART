@@ -1,5 +1,9 @@
 import { CategoryItem } from "../types";
 import { getAllPhotos, bulkImportPhotos } from "./db";
+import { safeGetLocalStorage, safeSetLocalStorage } from "./safeStorage";
+
+const SHOTLIST_STORAGE_KEY = "posing_shotlist_v1";
+const CAPTURED_STORAGE_KEY = "posing_captured_v1";
 
 export interface BackupData {
   version: number;
@@ -9,6 +13,8 @@ export interface BackupData {
     kyyeu?: string;
     canhan?: string;
   };
+  shotlist?: string[];
+  captured?: string[];
   kyyeuData: CategoryItem[];
   canhanData: CategoryItem[];
   photos: Array<{
@@ -16,7 +22,23 @@ export interface BackupData {
     dataUrl: string;
     note?: string;
     createdAt?: number;
+    cloudId?: string;
+    syncId?: string;
+    ownerUserId?: string;
+    imageVersion?: number;
   }>;
+}
+
+function readStringArrayFromStorage(key: string): string[] | undefined {
+  const raw = safeGetLocalStorage(key);
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return undefined;
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return undefined;
+  }
 }
 
 // Convert Blob to Base64
@@ -55,6 +77,10 @@ export async function exportAllData(
         dataUrl,
         note: photo.note || "",
         createdAt: photo.createdAt,
+        ...(photo.cloudId ? { cloudId: photo.cloudId } : {}),
+        ...(photo.syncId ? { syncId: photo.syncId } : {}),
+        ...(photo.ownerUserId ? { ownerUserId: photo.ownerUserId } : {}),
+        ...(photo.imageVersion !== undefined ? { imageVersion: photo.imageVersion } : {}),
       });
     } catch (err) {
       console.warn("Failed to convert photo to base64", err);
@@ -62,15 +88,20 @@ export async function exportAllData(
   }
 
   const sectionCovers = {
-    kyyeu: localStorage.getItem("cover-section-kyyeu") || undefined,
-    canhan: localStorage.getItem("cover-section-canhan") || undefined,
+    kyyeu: safeGetLocalStorage("cover-section-kyyeu") || undefined,
+    canhan: safeGetLocalStorage("cover-section-canhan") || undefined,
   };
 
+  const shotlist = readStringArrayFromStorage(SHOTLIST_STORAGE_KEY);
+  const captured = readStringArrayFromStorage(CAPTURED_STORAGE_KEY);
+
   const backup: BackupData = {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     doneStatus,
     sectionCovers,
+    ...(shotlist ? { shotlist } : {}),
+    ...(captured ? { captured } : {}),
     kyyeuData,
     canhanData,
     photos: photosPayload,
@@ -86,7 +117,7 @@ export async function exportAllData(
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export async function importBackupData(file: File): Promise<{
@@ -97,25 +128,35 @@ export async function importBackupData(file: File): Promise<{
   const text = await file.text();
   const data: BackupData = JSON.parse(text);
 
-  if (!data || !data.kyyeuData || !data.canhanData) {
+  if (!data || !Array.isArray(data.kyyeuData) || !Array.isArray(data.canhanData)) {
     throw new Error("File sao lưu không đúng định dạng POSING ART HANDBOOK.");
   }
 
   // Restore done status to localStorage
   if (data.doneStatus) {
     Object.entries(data.doneStatus).forEach(([key, val]) => {
-      localStorage.setItem(`done-${key}`, String(val));
+      safeSetLocalStorage(`done-${key}`, String(val));
     });
   }
 
   // Restore section covers if present
   if (data.sectionCovers) {
     if (data.sectionCovers.kyyeu) {
-      localStorage.setItem("cover-section-kyyeu", data.sectionCovers.kyyeu);
+      safeSetLocalStorage("cover-section-kyyeu", data.sectionCovers.kyyeu);
     }
     if (data.sectionCovers.canhan) {
-      localStorage.setItem("cover-section-canhan", data.sectionCovers.canhan);
+      safeSetLocalStorage("cover-section-canhan", data.sectionCovers.canhan);
     }
+  }
+
+  // Restore shotlist & captured status (v2 backups; v1 backups omit these safely)
+  if (Array.isArray(data.shotlist)) {
+    const validShotlist = data.shotlist.filter((item): item is string => typeof item === "string");
+    safeSetLocalStorage(SHOTLIST_STORAGE_KEY, JSON.stringify(validShotlist));
+  }
+  if (Array.isArray(data.captured)) {
+    const validCaptured = data.captured.filter((item): item is string => typeof item === "string");
+    safeSetLocalStorage(CAPTURED_STORAGE_KEY, JSON.stringify(validCaptured));
   }
 
   // Restore photos into IndexedDB
@@ -320,11 +361,21 @@ export function exportSingleFileHtml(
 <input type="file" id="fileInput" style="display:none" accept="image/*" multiple>
 
 <script>
-const DATA_KYYEU = ${JSON.stringify(kyyeuData)};
-const DATA_CANHAN = ${JSON.stringify(canhanData)};
+const DATA_KYYEU = ${JSON.stringify(kyyeuData).replace(/</g, "\\u003c")};
+const DATA_CANHAN = ${JSON.stringify(canhanData).replace(/</g, "\\u003c")};
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
 let currentPoseKey = "", db;
 let currentType = 'kyyeu', currentCatIdx = 0;
+let activeRefUrls = [];
 
 const request = indexedDB.open("PosingArtDB", 1);
 request.onupgradeneeded = e => {
@@ -372,9 +423,9 @@ function renderGrid(type, catIdx) {
     const isDone = localStorage.getItem('done-' + key) === 'true';
     const card = document.createElement('div');
     card.className = 'pose-card' + (isDone ? ' done' : '');
-    card.innerHTML = '<span class="badge" id="badge-' + key + '"></span>' +
-      '<b>' + p.title + '</b>' +
-      (p.desc ? '<p>' + p.desc + '</p>' : '');
+    card.innerHTML = '<span class="badge" id="badge-' + escapeHtml(key) + '"></span>' +
+      '<b>' + escapeHtml(p.title) + '</b>' +
+      (p.desc ? '<p>' + escapeHtml(p.desc) + '</p>' : '');
     card.onclick = () => openModal(key, p.title, p.desc || "", p.tips);
     grid.appendChild(card);
   });
@@ -408,7 +459,7 @@ function openModal(key, title, desc, tips) {
 
   const tipsEl = document.getElementById('mTips');
   if (tips && tips.length > 0) {
-    tipsEl.innerHTML = '<strong>💡 Mẹo chụp:</strong><br>' + tips.join('<br>• ');
+    tipsEl.innerHTML = '<strong>💡 Mẹo chụp:</strong><br>' + tips.map(escapeHtml).join('<br>• ');
     tipsEl.style.display = 'block';
   } else {
     tipsEl.style.display = 'none';
@@ -435,6 +486,8 @@ function toggleDone() {
 }
 
 function renderRefs() {
+  activeRefUrls.forEach(u => URL.revokeObjectURL(u));
+  activeRefUrls = [];
   const container = document.getElementById('refsGrid');
   container.innerHTML = '<div class="ref-item ref-add" onclick="document.getElementById(\\'fileInput\\').click()">+</div>';
   if (!db) return;
@@ -442,9 +495,11 @@ function renderRefs() {
   const tx = db.transaction("photos", "readonly");
   tx.objectStore("photos").index("poseKey").getAll(currentPoseKey).onsuccess = e => {
     e.target.result.forEach(item => {
+      const objUrl = URL.createObjectURL(item.blob);
+      activeRefUrls.push(objUrl);
       const div = document.createElement('div');
       div.className = 'ref-item';
-      div.innerHTML = '<img src="' + URL.createObjectURL(item.blob) + '"><button class="ref-del" onclick="deleteImg(' + item.id + ')">✕</button>';
+      div.innerHTML = '<img src="' + objUrl + '"><button class="ref-del" onclick="deleteImg(' + Number(item.id) + ')">✕</button>';
       container.prepend(div);
     });
   };
@@ -492,5 +547,5 @@ function updateBadges() {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

@@ -48,6 +48,8 @@ export interface PhotoRecord {
   poseKey: string;
   legacyPoseKey?: string;
   blob: Blob | File;
+  thumbBlob?: Blob;
+  imageVersion?: number;
   dataUrl?: string;
   createdAt: number;
   note?: string;

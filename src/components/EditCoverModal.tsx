@@ -99,24 +99,37 @@ export const EditCoverModal: React.FC<EditCoverModalProps> = ({
 
   // Load existing photos from IndexedDB if editing a pose
   useEffect(() => {
-    if (poseKey && isOpen) {
-      setLoadingPhotos(true);
-      getPhotosForPose(poseKey)
-        .then((items: PhotoRecord[]) => {
-          const urls: string[] = [];
-          items.forEach((item) => {
-            try {
-              const url = URL.createObjectURL(item.blob);
-              urls.push(url);
-            } catch (e) {
-              console.error(e);
-            }
-          });
-          setSavedPhotos(urls);
-        })
-        .catch(console.error)
-        .finally(() => setLoadingPhotos(false));
+    if (!poseKey || !isOpen) {
+      setSavedPhotos([]);
+      return;
     }
+    let cancelled = false;
+    let createdUrls: string[] = [];
+    setLoadingPhotos(true);
+    getPhotosForPose(poseKey)
+      .then((items: PhotoRecord[]) => {
+        if (cancelled) return;
+        const urls: string[] = [];
+        items.forEach((item) => {
+          try {
+            const url = URL.createObjectURL(item.blob);
+            urls.push(url);
+          } catch (e) {
+            console.error(e);
+          }
+        });
+        createdUrls = urls;
+        setSavedPhotos(urls);
+      })
+      .catch(console.error)
+      .finally(() => {
+        if (!cancelled) setLoadingPhotos(false);
+      });
+
+    return () => {
+      cancelled = true;
+      createdUrls.forEach((url) => URL.revokeObjectURL(url));
+    };
   }, [poseKey, isOpen]);
 
   if (!isOpen) return null;

@@ -1,5 +1,6 @@
 import { PhotoRecord } from "../types";
 import { getCurrentUser } from "./userAuth";
+import { compressPhotoBlob, createThumbnailBlob } from "./imageProcessing";
 
 const DB_NAME = "PosingArtDB";
 const DB_VERSION = 1;
@@ -36,8 +37,16 @@ export function openDatabase(): Promise<IDBDatabase> {
     };
 
     request.onsuccess = (event) => {
-      dbInstance = (event.target as IDBOpenDBRequest).result;
-      resolve(dbInstance);
+      const db = (event.target as IDBOpenDBRequest).result;
+      db.onclose = () => {
+        if (dbInstance === db) dbInstance = null;
+      };
+      db.onversionchange = () => {
+        db.close();
+        if (dbInstance === db) dbInstance = null;
+      };
+      dbInstance = db;
+      resolve(db);
     };
 
     request.onerror = (event) => {
@@ -71,19 +80,30 @@ export async function addPhotos(
     uploadedBy?: string;
     uploaderRole?: "admin" | "member";
     reservedImageCount?: number;
+    imageVersion?: number;
   },
 ): Promise<number[]> {
   if (!blobs.length) return [];
+  // Compress & generate thumbnails BEFORE opening an IDB transaction to avoid TransactionInactiveError.
+  const preparedMedia = await Promise.all(
+    blobs.map(async (rawBlob) => {
+      const compressed = await compressPhotoBlob(rawBlob);
+      const thumbBlob = await createThumbnailBlob(compressed);
+      return { blob: compressed, thumbBlob };
+    }),
+  );
   const db = await openDatabase();
   const uploaderRole = extra?.uploaderRole || getCurrentUser()?.role || "member";
   const currentUser = getCurrentUser();
   const createdAt = Date.now();
-  const items: Array<Omit<PhotoRecord, "id">> = blobs.map((blob, index) => ({
+  const items: Array<Omit<PhotoRecord, "id">> = preparedMedia.map(({ blob, thumbBlob }, index) => ({
     poseKey,
     syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
       ? crypto.randomUUID()
       : `photo-${createdAt}-${index}-${Math.random().toString(36).slice(2)}`,
     blob,
+    thumbBlob,
+    imageVersion: extra?.imageVersion,
     note: note || "",
     cloudId,
     ownerUserId: currentUser?.id,
@@ -146,6 +166,36 @@ export async function updatePhotoCloudState(
       item.syncId = syncId;
       if (cloudId) item.cloudId = cloudId;
       if (ownerUserId) item.ownerUserId = ownerUserId;
+      const putReq = store.put(item);
+      putReq.onsuccess = () => resolve(true);
+      putReq.onerror = () => reject(putReq.error);
+    };
+    getReq.onerror = () => reject(getReq.error);
+  });
+}
+
+export async function updateLocalPhotoMedia(
+  id: number,
+  blob: Blob,
+  thumbBlob: Blob | undefined,
+  imageVersion?: number,
+): Promise<boolean> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const item = getReq.result as PhotoRecord | undefined;
+      if (!item) {
+        resolve(false);
+        return;
+      }
+      item.blob = blob;
+      item.thumbBlob = thumbBlob;
+      if (imageVersion !== undefined) {
+        item.imageVersion = imageVersion;
+      }
       const putReq = store.put(item);
       putReq.onsuccess = () => resolve(true);
       putReq.onerror = () => reject(putReq.error);
@@ -245,36 +295,124 @@ export async function deletePhotosForPoses(poseKeys: string[]): Promise<number> 
   return ids.length;
 }
 
-export async function getPhotoCounts(): Promise<Record<string, number>> {
+/** Remove cached cloud photos locally after an administrator deleted them on the server.
+ *  NEVER deletes local-only records where `cloudId == null`. */
+export async function deletePhotosByCloudIds(cloudIds: string[]): Promise<number> {
+  if (!cloudIds.length) return 0;
+  const idSet = new Set(cloudIds.filter((id): id is string => typeof id === "string" && id.length > 0));
+  if (!idSet.size) return 0;
   const photos = await getAllPhotos();
-  const counts: Record<string, number> = {};
-  for (const p of photos) {
-    counts[p.poseKey] = (counts[p.poseKey] || 0) + 1;
-  }
-  return counts;
+  const idsToDelete = photos
+    .filter((photo) => Boolean(photo.cloudId) && idSet.has(photo.cloudId!))
+    .map((photo) => photo.id);
+  if (!idsToDelete.length) return 0;
+
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    idsToDelete.forEach((id) => store.delete(id));
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error || new Error("Không thể xóa ảnh đã xóa trên Cloud."));
+  });
+  return idsToDelete.length;
+}
+
+export async function getPhotoCounts(): Promise<Record<string, number>> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const index = store.index("poseKey");
+    const counts: Record<string, number> = {};
+    const req = index.openKeyCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve(counts);
+        return;
+      }
+      const key = String(cursor.key);
+      counts[key] = (counts[key] || 0) + 1;
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+export async function hasPendingLocalPhotos(): Promise<boolean> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readonly");
+    const store = tx.objectStore(STORE_NAME);
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve(false);
+        return;
+      }
+      const record = cursor.value as PhotoRecord;
+      if (!record.cloudId) {
+        resolve(true);
+        return;
+      }
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
 }
 
 export async function bulkImportPhotos(
-  items: Array<{ poseKey: string; dataUrl: string; note?: string; createdAt?: number }>
+  items: Array<{
+    poseKey: string;
+    dataUrl: string;
+    note?: string;
+    createdAt?: number;
+    cloudId?: string;
+    syncId?: string;
+    ownerUserId?: string;
+    imageVersion?: number;
+  }>
 ): Promise<number> {
   const db = await openDatabase();
+  const existingPhotos = await getAllPhotos();
+  const existingCloudIds = new Set(
+    existingPhotos.map((p) => p.cloudId).filter((id): id is string => Boolean(id)),
+  );
+  const existingSyncIds = new Set(
+    existingPhotos.map((p) => p.syncId).filter((id): id is string => Boolean(id)),
+  );
   let importedCount = 0;
 
   for (const item of items) {
     try {
-      // convert dataUrl to Blob
+      if (item.cloudId && existingCloudIds.has(item.cloudId)) continue;
+      if (item.syncId && existingSyncIds.has(item.syncId)) continue;
+
+      // Convert dataUrl to Blob, compress & create thumbnail BEFORE opening the IDB transaction.
       const res = await fetch(item.dataUrl);
-      const blob = await res.blob();
+      const rawBlob = await res.blob();
+      const blob = await compressPhotoBlob(rawBlob);
+      const thumbBlob = await createThumbnailBlob(blob);
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
         const store = tx.objectStore(STORE_NAME);
         const req = store.add({
           poseKey: item.poseKey,
           blob,
+          thumbBlob,
           note: item.note || "",
           createdAt: item.createdAt || Date.now(),
+          ...(item.cloudId ? { cloudId: item.cloudId } : {}),
+          ...(item.syncId ? { syncId: item.syncId } : {}),
+          ...(item.ownerUserId ? { ownerUserId: item.ownerUserId } : {}),
+          ...(item.imageVersion !== undefined ? { imageVersion: item.imageVersion } : {}),
         });
         req.onsuccess = () => {
+          if (item.cloudId) existingCloudIds.add(item.cloudId);
+          if (item.syncId) existingSyncIds.add(item.syncId);
           importedCount++;
           resolve();
         };

@@ -1,6 +1,16 @@
 // Client-side Cloud Drive Sync manager
 // Coordinates synchronization between local IndexedDB and server-backed Cloud Drive
-import { getAllPhotos, addPhoto, openDatabase, updatePhotoCloudState, deletePhotosForPoses, remapPhotosToCategoryGalleries } from "./db";
+import {
+  getAllPhotos,
+  openDatabase,
+  updatePhotoCloudState,
+  updateLocalPhotoMedia,
+  deletePhotosForPoses,
+  deletePhotosByCloudIds,
+  remapPhotosToCategoryGalleries,
+} from "./db";
+import { compressPhotoBlob, createThumbnailBlob } from "./imageProcessing";
+import { safeSetLocalStorage } from "./safeStorage";
 import { getAdminToken } from "./adminAuth";
 import { getCurrentUser, refreshCurrentUserSession } from "./userAuth";
 import { serverUrl } from "../services/apiUrl";
@@ -28,6 +38,7 @@ export interface CloudSyncResponse {
   customCategories: any[];
   deletedCategories?: Array<{ section: "kyyeu" | "canhan"; categoryId: string; poseKeys: string[] }>;
   deletedPoseKeys?: string[];
+  deletedPhotoIds?: string[];
   updatedAt: number;
 }
 
@@ -41,27 +52,6 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
     reader.onerror = reject;
     reader.readAsDataURL(blob);
   });
-}
-
-async function compressPhotoForUpload(input: Blob | string): Promise<Blob> {
-  const source = typeof input === "string" ? await (await fetch(input)).blob() : input;
-  try {
-    const bitmap = await createImageBitmap(source, { imageOrientation: "from-image" });
-    const scale = Math.min(1, 1200 / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-    const context = canvas.getContext("2d");
-    if (!context) return source;
-    context.fillStyle = "#fff";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-    bitmap.close();
-    const compressed = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.75));
-    return compressed && compressed.size < source.size ? compressed : source;
-  } catch {
-    return source;
-  }
 }
 
 /**
@@ -80,7 +70,7 @@ export async function uploadPhotoToCloud(
   try {
     const user = getCurrentUser();
     if (!user?.token || (expectedUserId && user.id !== expectedUserId)) return { success: false };
-    const compressedPhoto = await compressPhotoForUpload(blobOrDataUrl);
+    const compressedPhoto = await compressPhotoBlob(blobOrDataUrl);
     const dataUrl = await blobToDataUrl(compressedPhoto);
 
     const upload = (token: string) => fetch(serverUrl("/api/cloud/upload-photo"), {
@@ -260,11 +250,7 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
     totalCloudPhotos = cloudData.photos?.length || 0;
 
     const deletedCategories = cloudData.deletedCategories || [];
-    try {
-      localStorage.setItem("posing_deleted_categories", JSON.stringify(deletedCategories));
-    } catch (error) {
-      console.warn("Could not cache deleted topic metadata:", error);
-    }
+    safeSetLocalStorage("posing_deleted_categories", JSON.stringify(deletedCategories));
     const deletedPoseKeys = [...new Set(deletedCategories.flatMap((category) => category.poseKeys || []))];
     if (deletedPoseKeys.length) await deletePhotosForPoses(deletedPoseKeys);
     for (const category of deletedCategories) {
@@ -272,10 +258,22 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
     }
     const individuallyDeletedPoseKeys = cloudData.deletedPoseKeys || [];
     if (individuallyDeletedPoseKeys.length) {
-      const localDeleted = JSON.parse(localStorage.getItem("posing_deleted_pose_keys") || "[]") as string[];
-      localStorage.setItem("posing_deleted_pose_keys", JSON.stringify([...new Set([...localDeleted, ...individuallyDeletedPoseKeys])]));
+      let localDeleted: string[] = [];
+      try {
+        const parsed = JSON.parse(localStorage.getItem("posing_deleted_pose_keys") || "[]");
+        if (Array.isArray(parsed)) {
+          localDeleted = parsed.filter((key): key is string => typeof key === "string");
+        }
+      } catch {
+        localDeleted = [];
+      }
+      safeSetLocalStorage("posing_deleted_pose_keys", JSON.stringify([...new Set([...localDeleted, ...individuallyDeletedPoseKeys])]));
       await deletePhotosForPoses(individuallyDeletedPoseKeys);
       window.dispatchEvent(new CustomEvent("cloud_poses_synced", { detail: { deletedPoseKeys: individuallyDeletedPoseKeys } }));
+    }
+    const deletedPhotoIds = cloudData.deletedPhotoIds || [];
+    if (deletedPhotoIds.length) {
+      await deletePhotosByCloudIds(deletedPhotoIds);
     }
     for (const poseKey of deletedPoseKeys) localStorage.removeItem(`done-${poseKey}`);
     window.dispatchEvent(new CustomEvent("cloud_categories_synced", { detail: { deletedCategories } }));
@@ -285,12 +283,20 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
 
     // 2. Get local photos
     const localPhotos = await getAllPhotos();
-    const localCloudIds = new Set(localPhotos.map((photo) => photo.cloudId).filter((id): id is string => Boolean(id)));
+    const localByCloudId = new Map(
+      localPhotos
+        .filter((photo): photo is typeof photo & { cloudId: string } => Boolean(photo.cloudId))
+        .map((photo) => [photo.cloudId, photo]),
+    );
 
-    // 3. Download photos from Cloud that aren't yet in local IndexedDB
+    // 3. Download photos from Cloud that aren't yet in local IndexedDB or have a newer imageVersion
     if (cloudData.photos && cloudData.photos.length > 0) {
       const db = await openDatabase();
-      const pendingPhotos = cloudData.photos.filter((photo) => !localCloudIds.has(photo.id));
+      const pendingPhotos = cloudData.photos.filter((photo) => {
+        const localPhoto = localByCloudId.get(photo.id);
+        if (!localPhoto) return true;
+        return photo.imageVersion != null && photo.imageVersion !== localPhoto.imageVersion;
+      });
       let nextPhotoIndex = 0;
       const downloadWorker = async () => {
         while (nextPhotoIndex < pendingPhotos.length) {
@@ -302,24 +308,45 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
             if (!contentData.photo?.dataUrl) throw new Error("Cloud photo response did not include image data");
             const photoRes = await fetch(contentData.photo.dataUrl);
             const blob = await photoRes.blob();
-            await new Promise<void>((resolve, reject) => {
-              const tx = db.transaction("photos", "readwrite");
-              const store = tx.objectStore("photos");
-              const req = store.add({
+            const thumbBlob = await createThumbnailBlob(blob);
+            const existingLocal = localByCloudId.get(cp.id);
+            if (existingLocal) {
+              await updateLocalPhotoMedia(existingLocal.id, blob, thumbBlob, cp.imageVersion);
+              existingLocal.blob = blob;
+              existingLocal.thumbBlob = thumbBlob;
+              existingLocal.imageVersion = cp.imageVersion;
+              downloaded++;
+            } else {
+              await new Promise<void>((resolve, reject) => {
+                const tx = db.transaction("photos", "readwrite");
+                const store = tx.objectStore("photos");
+                const req = store.add({
+                  poseKey: cp.poseKey,
+                  blob,
+                  thumbBlob,
+                  note: cp.note || "",
+                  createdAt: cp.createdAt || Date.now(),
+                  cloudId: cp.id,
+                  imageVersion: cp.imageVersion,
+                  syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
+                    ? crypto.randomUUID()
+                    : `cloud-${cp.id}`,
+                });
+                req.onsuccess = () => resolve();
+                req.onerror = () => reject(req.error);
+              });
+              downloaded++;
+              localByCloudId.set(cp.id, {
+                id: -1,
                 poseKey: cp.poseKey,
                 blob,
+                thumbBlob,
                 note: cp.note || "",
                 createdAt: cp.createdAt || Date.now(),
                 cloudId: cp.id,
-                syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
-                  ? crypto.randomUUID()
-                  : `cloud-${cp.id}`,
+                imageVersion: cp.imageVersion,
               });
-              req.onsuccess = () => resolve();
-              req.onerror = () => reject(req.error);
-            });
-            downloaded++;
-            localCloudIds.add(cp.id);
+            }
           } catch (e) {
             console.warn("Failed caching cloud photo to indexeddb", e);
           }
@@ -344,6 +371,129 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
 if (typeof window !== "undefined") {
   window.addEventListener("online", () => { void performCloudSync(); });
   window.addEventListener("auth_state_changed", () => { void performCloudSync(); });
+}
+
+const offlineDownloadInFlight = new Map<string, Promise<{ downloaded: number; failed: number }>>();
+
+export function downloadCategoryForOffline(
+  poseKey: string,
+  photoIds: string[],
+  onProgress?: (done: number, total: number) => void,
+  expectedVersions?: Record<string, number | undefined>,
+): Promise<{ downloaded: number; failed: number }> {
+  const existingTask = offlineDownloadInFlight.get(poseKey);
+  if (existingTask) return existingTask;
+
+  const task = downloadCategoryForOfflineInternal(poseKey, photoIds, onProgress, expectedVersions).finally(() => {
+    if (offlineDownloadInFlight.get(poseKey) === task) {
+      offlineDownloadInFlight.delete(poseKey);
+    }
+  });
+  offlineDownloadInFlight.set(poseKey, task);
+  return task;
+}
+
+async function downloadCategoryForOfflineInternal(
+  poseKey: string,
+  photoIds: string[],
+  onProgress?: (done: number, total: number) => void,
+  expectedVersions?: Record<string, number | undefined>,
+): Promise<{ downloaded: number; failed: number }> {
+  const uniqueIds = [...new Set(photoIds.filter((id): id is string => typeof id === "string" && id.length > 0))];
+  if (!uniqueIds.length) {
+    onProgress?.(0, 0);
+    return { downloaded: 0, failed: 0 };
+  }
+
+  const allLocalPhotos = await getAllPhotos();
+  const localByCloudId = new Map(
+    allLocalPhotos
+      .filter((photo): photo is typeof photo & { cloudId: string } => Boolean(photo.cloudId))
+      .map((photo) => [photo.cloudId, photo]),
+  );
+  const idsToDownload = uniqueIds.filter((id) => {
+    const localPhoto = localByCloudId.get(id);
+    if (!localPhoto) return true;
+    const expectedVersion = expectedVersions?.[id];
+    return expectedVersion != null && expectedVersion !== localPhoto.imageVersion;
+  });
+  if (!idsToDownload.length) {
+    onProgress?.(0, 0);
+    return { downloaded: 0, failed: 0 };
+  }
+
+  const db = await openDatabase();
+  let downloaded = 0;
+  let failed = 0;
+  let processed = 0;
+  let nextIndex = 0;
+  const total = idsToDownload.length;
+  onProgress?.(0, total);
+
+  const worker = async () => {
+    while (nextIndex < idsToDownload.length) {
+      const cloudId = idsToDownload[nextIndex++];
+      try {
+        const contentRes = await fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}/content`));
+        if (!contentRes.ok) throw new Error(`Cloud photo content request failed (${contentRes.status})`);
+        const contentData = await contentRes.json() as {
+          photo?: {
+            dataUrl?: string;
+            imageVersion?: number;
+            note?: string;
+            createdAt?: number;
+            uploadedBy?: string;
+            uploaderRole?: "admin" | "member";
+          };
+        };
+        if (!contentData.photo?.dataUrl) throw new Error("Cloud photo response did not include image data");
+        const photoRes = await fetch(contentData.photo.dataUrl);
+        const blob = await photoRes.blob();
+        const thumbBlob = await createThumbnailBlob(blob);
+        const existingLocal = localByCloudId.get(cloudId);
+        if (existingLocal) {
+          if (contentData.photo.imageVersion !== existingLocal.imageVersion) {
+            await updateLocalPhotoMedia(existingLocal.id, blob, thumbBlob, contentData.photo.imageVersion);
+            existingLocal.blob = blob;
+            existingLocal.thumbBlob = thumbBlob;
+            existingLocal.imageVersion = contentData.photo.imageVersion;
+            downloaded += 1;
+          }
+        } else {
+          await new Promise<void>((resolve, reject) => {
+            const tx = db.transaction("photos", "readwrite");
+            const store = tx.objectStore("photos");
+            const req = store.add({
+              poseKey,
+              blob,
+              thumbBlob,
+              note: contentData.photo?.note || "",
+              createdAt: contentData.photo?.createdAt || Date.now(),
+              uploadedBy: contentData.photo?.uploadedBy,
+              uploaderRole: contentData.photo?.uploaderRole,
+              cloudId,
+              imageVersion: contentData.photo?.imageVersion,
+              syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
+                ? crypto.randomUUID()
+                : `cloud-${cloudId}`,
+            });
+            req.onsuccess = () => resolve();
+            req.onerror = () => reject(req.error);
+          });
+          downloaded += 1;
+        }
+      } catch (error) {
+        failed += 1;
+        console.warn(`[Offline Download] Failed to cache photo ${cloudId}:`, error);
+      } finally {
+        processed += 1;
+        onProgress?.(processed, total);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(4, idsToDownload.length) }, () => worker()));
+  return { downloaded, failed };
 }
 
 /**

@@ -16,6 +16,9 @@ import { APP_RELEASE_DATE, APP_VERSION, CURRENT_RELEASE_NOTES } from "./src/vers
 import { INITIAL_DATA_CANHAN, INITIAL_DATA_KYYEU } from "./src/data/posesData";
 import { appendGalleryPhotoReferences, categoryGalleryKey, createLegacyPoseKeyMap, remapLegacyGalleryPhotos, UNCATEGORIZED_CATEGORY_ID } from "./src/utils/categoryGallery";
 import { stripSeedGalleryPhotosFromCloudCategories } from "./src/utils/seedGalleryPhotos";
+import { resolveServerLwwTimestamp } from "./src/utils/lwwTimestamp";
+
+export { resolveServerLwwTimestamp };
 
 dotenv.config();
 
@@ -179,6 +182,17 @@ interface StoredUser {
   createdAt: number;
 }
 
+const MAX_DELETED_PHOTO_IDS = 2000;
+
+function recordDeletedPhotoId(id: string): void {
+  if (!id) return;
+  cloudStore.deletedPhotoIds = cloudStore.deletedPhotoIds.filter((existing) => existing !== id);
+  cloudStore.deletedPhotoIds.push(id);
+  if (cloudStore.deletedPhotoIds.length > MAX_DELETED_PHOTO_IDS) {
+    cloudStore.deletedPhotoIds = cloudStore.deletedPhotoIds.slice(-MAX_DELETED_PHOTO_IDS);
+  }
+}
+
 interface CloudDriveData {
   adminPin: string;
   adminPinEnvFingerprint?: string;
@@ -193,6 +207,7 @@ interface CloudDriveData {
   customCategories: any[];
   deletedCategories: Array<{ section: "kyyeu" | "canhan"; categoryId: string; poseKeys: string[] }>;
   deletedPoseKeys: string[];
+  deletedPhotoIds: string[];
   updatedAt: number;
   legacyMigrationComplete?: boolean;
   galleryV300MigrationComplete?: boolean;
@@ -424,6 +439,7 @@ function createEmptyCloudStore(): CloudDriveData {
     customCategories: [],
     deletedCategories: [],
     deletedPoseKeys: [],
+    deletedPhotoIds: [],
     updatedAt: Date.now(),
   };
 }
@@ -450,6 +466,9 @@ function normalizeCloudStore(input: LegacyCloudDriveData | Partial<CloudDriveDat
   data.customCategories ||= [];
   data.deletedCategories ||= [];
   data.deletedPoseKeys ||= [];
+  data.deletedPhotoIds = Array.isArray(data.deletedPhotoIds)
+    ? data.deletedPhotoIds.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-MAX_DELETED_PHOTO_IDS)
+    : [];
 
   // Remove access tokens accidentally embedded in profile sync records by
   // older clients before writing the data to MongoDB.
@@ -532,7 +551,14 @@ async function syncMongoCollection(
   collection: Collection<any>,
   documents: Array<Record<string, unknown>>,
   previousDocuments?: Array<Record<string, unknown>>,
+  allowEmpty = false,
 ): Promise<void> {
+  if (!allowEmpty && previousDocuments && previousDocuments.length > 5 && documents.length === 0) {
+    console.error(
+      `[MongoDB Safety Guard] Refusing to wipe collection "${collection.collectionName}" (${previousDocuments.length} -> 0 documents).`,
+    );
+    throw new Error(`MongoDB safety guard blocked full wipe of ${collection.collectionName}`);
+  }
   const previousById = new Map((previousDocuments || []).map((document) => [String(document._id), document]));
   const changedDocuments = documents.filter((document) => {
     if (!previousDocuments) return true;
@@ -577,10 +603,17 @@ async function syncMongoPhotoMetadata(
   collection: Collection<any>,
   photos: CloudPhotoItem[],
   previousPhotos?: CloudPhotoItem[],
+  allowEmpty = false,
 ): Promise<void> {
   if (!previousPhotos) {
     console.warn("[MongoDB] Skipping cloud photo metadata sync because the previous photo snapshot is unavailable.");
     return;
+  }
+  if (!allowEmpty && previousPhotos.length > 5 && photos.length === 0) {
+    console.error(
+      `[MongoDB Safety Guard] Refusing to wipe photo collection "${collection.collectionName}" (${previousPhotos.length} -> 0 photos).`,
+    );
+    throw new Error(`MongoDB safety guard blocked full wipe of ${collection.collectionName}`);
   }
   const previousById = new Map(previousPhotos.map((photo) => [photo.id, photo]));
   const currentById = new Map(photos.map((photo) => [photo.id, photo]));
@@ -594,8 +627,13 @@ async function syncMongoPhotoMetadata(
   if (removedIds.length) await collection.deleteMany({ _id: { $in: removedIds } });
 }
 
-async function persistMongoStore(data: CloudDriveData, previousData?: CloudDriveData): Promise<void> {
+async function persistMongoStore(
+  data: CloudDriveData,
+  previousData?: CloudDriveData,
+  options?: { allowEmptyCollections?: Set<string> },
+): Promise<void> {
   if (!mongoCollections) throw new Error("MongoDB storage is not initialized.");
+  const allowEmpty = options?.allowEmptyCollections;
   const currentPoseIds = customPoseStorageIds(data.customPoses);
   const previousPoseIds = previousData ? customPoseStorageIds(previousData.customPoses) : [];
   const toUserDocuments = (items: StoredUser[]) => items.map((user) => ({
@@ -616,13 +654,14 @@ async function persistMongoStore(data: CloudDriveData, previousData?: CloudDrive
     data: category,
   }));
   const writes: Promise<void>[] = [
-    syncMongoCollection(mongoCollections.users, toUserDocuments(data.users), previousData && toUserDocuments(previousData.users)),
-    syncMongoPhotoMetadata(mongoCollections.photos, data.photos, previousData?.photos),
-    syncMongoCollection(mongoCollections.records, toRecordDocuments(data.records), previousData && toRecordDocuments(previousData.records)),
+    syncMongoCollection(mongoCollections.users, toUserDocuments(data.users), previousData && toUserDocuments(previousData.users), false),
+    syncMongoPhotoMetadata(mongoCollections.photos, data.photos, previousData?.photos, Boolean(allowEmpty?.has("photos"))),
+    syncMongoCollection(mongoCollections.records, toRecordDocuments(data.records), previousData && toRecordDocuments(previousData.records), Boolean(allowEmpty?.has("records"))),
     syncMongoCollection(
       mongoCollections.customCategories,
       toCategoryDocuments(data.customCategories),
       previousData && toCategoryDocuments(previousData.customCategories),
+      Boolean(allowEmpty?.has("customCategories")),
     ),
   ];
   if (!data.galleryV300MigrationComplete) {
@@ -630,6 +669,7 @@ async function persistMongoStore(data: CloudDriveData, previousData?: CloudDrive
       mongoCollections.customPoses,
       toPoseDocuments(data.customPoses, currentPoseIds),
       previousData && toPoseDocuments(previousData.customPoses, previousPoseIds),
+      Boolean(allowEmpty?.has("customPoses")),
     ));
   }
   await Promise.all(writes);
@@ -643,6 +683,7 @@ async function persistMongoStore(data: CloudDriveData, previousData?: CloudDrive
       legacyMigrationComplete: data.legacyMigrationComplete === true,
       deletedCategories: data.deletedCategories,
       deletedPoseKeys: data.deletedPoseKeys,
+      deletedPhotoIds: (data.deletedPhotoIds || []).slice(-MAX_DELETED_PHOTO_IDS),
       galleryV300MigrationComplete: data.galleryV300MigrationComplete === true,
       galleryV300BackupReference: data.galleryV300BackupReference,
     },
@@ -672,6 +713,9 @@ async function loadMongoStore(): Promise<CloudDriveData> {
     legacyMigrationComplete: metadata?.legacyMigrationComplete === true,
     deletedCategories: Array.isArray(metadata?.deletedCategories) ? metadata.deletedCategories : [],
     deletedPoseKeys: Array.isArray(metadata?.deletedPoseKeys) ? metadata.deletedPoseKeys : [],
+    deletedPhotoIds: Array.isArray(metadata?.deletedPhotoIds)
+      ? metadata.deletedPhotoIds.filter((id: unknown): id is string => typeof id === "string" && id.length > 0).slice(-MAX_DELETED_PHOTO_IDS)
+      : [],
     galleryV300MigrationComplete: metadata?.galleryV300MigrationComplete === true,
     galleryV300BackupReference: typeof metadata?.galleryV300BackupReference === "string" ? metadata.galleryV300BackupReference : undefined,
     users: users.map((document) => removeStorageFields(document) as unknown as StoredUser),
@@ -855,9 +899,9 @@ let saveQueue: Promise<void> = Promise.resolve();
 let lastPersistedStore: CloudDriveData | undefined;
 
 function saveStore(): Promise<void> {
-  cloudStore.updatedAt = Date.now();
-  const snapshot = structuredClone(cloudStore);
   const saveOperation = saveQueue.then(async () => {
+    cloudStore.updatedAt = Date.now();
+    const snapshot = structuredClone(cloudStore);
     await persistMongoStore(snapshot, lastPersistedStore);
     lastPersistedStore = structuredClone(snapshot);
   });
@@ -865,6 +909,40 @@ function saveStore(): Promise<void> {
     console.error("[MongoDB] Failed to persist cloud data:", err);
   });
   return saveOperation;
+}
+
+async function withStoreMutation<T>(
+  mutator: () => T | Promise<T>,
+  options?: { shouldPersist?: (result: T) => boolean; allowEmptyCollections?: Set<string> },
+): Promise<T> {
+  let release!: () => void;
+  const previous = saveQueue;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  saveQueue = current;
+
+  await previous;
+  const rollbackSnapshot = structuredClone(cloudStore);
+  try {
+    const result = await mutator();
+    const shouldPersist = options?.shouldPersist ? options.shouldPersist(result) : true;
+    if (shouldPersist) {
+      cloudStore.updatedAt = Date.now();
+      const snapshot = structuredClone(cloudStore);
+      await persistMongoStore(snapshot, lastPersistedStore, {
+        allowEmptyCollections: options?.allowEmptyCollections,
+      });
+      lastPersistedStore = structuredClone(snapshot);
+    }
+    return result;
+  } catch (error) {
+    cloudStore = rollbackSnapshot;
+    console.error("[MongoDB] Store mutation failed; rolled back in-memory state:", error);
+    throw error;
+  } finally {
+    release();
+  }
 }
 
 // ==========================================
@@ -951,26 +1029,29 @@ app.post("/api/auth/register", asyncRoute(async (req, res) => {
       return res.status(400).json({ success: false, error: "Tên tài khoản này đã được dành riêng cho Admin" });
     }
 
-    const exists = cloudStore.users.some(
-      (u) => u.username.toLowerCase() === cleanUser.toLowerCase()
-    );
-    if (exists) {
+    const newUser = await withStoreMutation(() => {
+      const exists = cloudStore.users.some(
+        (u) => u.username.toLowerCase() === cleanUser.toLowerCase()
+      );
+      if (exists) return null;
+
+      const created: StoredUser = {
+        id: `user-${randomBytes(16).toString("hex")}`,
+        username: cleanUser,
+        passwordHash: hashPassword(cleanPass),
+        name: cleanName || cleanUser,
+        role: "member",
+        authType: "credentials",
+        avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80",
+        createdAt: Date.now(),
+      };
+      cloudStore.users.push(created);
+      return created;
+    }, { shouldPersist: (created) => created !== null });
+
+    if (!newUser) {
       return res.status(400).json({ success: false, error: "Tên tài khoản đã tồn tại, vui lòng chọn tên khác" });
     }
-
-    const newUser: StoredUser = {
-      id: `user-${randomBytes(16).toString("hex")}`,
-      username: cleanUser,
-      passwordHash: hashPassword(cleanPass),
-      name: cleanName || cleanUser,
-      role: "member",
-      authType: "credentials",
-      avatar: "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80",
-      createdAt: Date.now(),
-    };
-
-    cloudStore.users.push(newUser);
-    await saveStore();
 
     const token = createAuthToken(newUser);
     const { passwordHash, ...safeUser } = newUser;
@@ -1010,38 +1091,34 @@ app.post("/api/share/category-token", asyncRoute(async (req, res) => {
   }
   const builtInCategories = section === "kyyeu" ? INITIAL_DATA_KYYEU : INITIAL_DATA_CANHAN;
   const known = builtInCategories.some((category) => category.id === categoryId);
-  const galleryId = `category-gallery:${section}:${categoryId}`;
-  let gallery = cloudStore.customCategories.find((item) => item?.id === galleryId && item?.kind === "categoryGallery");
-  if (!known && !gallery) return res.status(404).json({ success: false, error: "Không tìm thấy danh mục công khai" });
-  const galleryWasCreated = !gallery;
-  const previousGallery = gallery ? structuredClone(gallery) : undefined;
-  if (!gallery) {
-    const galleryKey = categoryGalleryKey(section, categoryId);
-    gallery = { id: galleryId, kind: "categoryGallery", section, categoryId, galleryKey, images: [] };
-    cloudStore.customCategories.push(gallery);
-  }
-  if (typeof gallery.shareToken !== "string" || gallery.shareToken.length < 32) {
-    let token: string;
-    do {
-      token = randomBytes(32).toString("base64url");
-    } while (cloudStore.customCategories.some((item) => item !== gallery && item?.shareToken === token));
-    gallery.shareToken = token;
-    gallery.section = section;
-    gallery.categoryId = categoryId;
-    gallery.galleryKey ||= categoryGalleryKey(section, categoryId);
-    gallery.images ||= [];
-    try {
-      await saveStore();
-    } catch (error) {
-      if (galleryWasCreated) cloudStore.customCategories = cloudStore.customCategories.filter((item) => item !== gallery);
-      else {
-        const galleryIndex = cloudStore.customCategories.indexOf(gallery);
-        if (galleryIndex >= 0 && previousGallery) cloudStore.customCategories[galleryIndex] = previousGallery;
-      }
-      throw error;
+  const shareResult = await withStoreMutation(() => {
+    const galleryId = `category-gallery:${section}:${categoryId}`;
+    let gallery = cloudStore.customCategories.find((item) => item?.id === galleryId && item?.kind === "categoryGallery");
+    if (!known && !gallery) return { found: false as const, changed: false, shareToken: "" };
+    let changed = false;
+    if (!gallery) {
+      const galleryKey = categoryGalleryKey(section, categoryId);
+      gallery = { id: galleryId, kind: "categoryGallery", section, categoryId, galleryKey, images: [] };
+      cloudStore.customCategories.push(gallery);
+      changed = true;
     }
-  }
-  res.json({ success: true, shareToken: gallery.shareToken });
+    if (typeof gallery.shareToken !== "string" || gallery.shareToken.length < 32) {
+      let token: string;
+      do {
+        token = randomBytes(32).toString("base64url");
+      } while (cloudStore.customCategories.some((item) => item !== gallery && item?.shareToken === token));
+      gallery.shareToken = token;
+      gallery.section = section;
+      gallery.categoryId = categoryId;
+      gallery.galleryKey ||= categoryGalleryKey(section, categoryId);
+      gallery.images ||= [];
+      changed = true;
+    }
+    return { found: true as const, changed, shareToken: gallery.shareToken as string };
+  }, { shouldPersist: (result) => result.found && result.changed });
+
+  if (!shareResult.found) return res.status(404).json({ success: false, error: "Không tìm thấy danh mục công khai" });
+  res.json({ success: true, shareToken: shareResult.shareToken });
 }));
 
 app.get("/api/share/:shareToken", (req, res) => {
@@ -1088,6 +1165,7 @@ app.get("/api/cloud/sync", (_req, res) => {
     customCategories: cloudStore.customCategories.map(({ shareToken: _shareToken, ownerUserId: _ownerUserId, ...category }) => category),
     deletedCategories: cloudStore.deletedCategories,
     deletedPoseKeys: cloudStore.deletedPoseKeys,
+    deletedPhotoIds: cloudStore.deletedPhotoIds,
     updatedAt: cloudStore.updatedAt,
   });
 });
@@ -1098,10 +1176,21 @@ app.get("/api/cloud/photo/:id/content", asyncRoute(async (req, res) => {
   if (!mongoCollections) return res.status(503).json({ success: false, error: "Kho ảnh chưa sẵn sàng" });
   const photo = await mongoCollections.photos.findOne(
     { _id: req.params.id },
-    { projection: { _id: 0, id: 1, dataUrl: 1 } },
+    { projection: { _id: 0, id: 1, dataUrl: 1, imageVersion: 1, note: 1, createdAt: 1, uploadedBy: 1, uploaderRole: 1 } },
   );
   if (!photo || typeof photo.dataUrl !== "string") return res.status(404).json({ success: false, error: "Không tìm thấy ảnh" });
-  res.json({ success: true, photo: { id: photo.id, dataUrl: photo.dataUrl } });
+  res.json({
+    success: true,
+    photo: {
+      id: photo.id,
+      dataUrl: photo.dataUrl,
+      imageVersion: photo.imageVersion,
+      note: photo.note,
+      createdAt: photo.createdAt,
+      uploadedBy: photo.uploadedBy,
+      uploaderRole: photo.uploaderRole,
+    },
+  });
 }));
 
 // Stable public image URL used by visual-search providers such as Google Lens.
@@ -1116,10 +1205,17 @@ app.get("/api/cloud/photo/:id/image", asyncRoute(async (req, res) => {
     res.setHeader("Cache-Control", "no-cache, must-revalidate");
     return res.redirect(302, `/api/cloud/photo/${encodeURIComponent(req.params.id)}/image?v=${photo.imageVersion}`);
   }
-  const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=]+)$/.exec(photo.dataUrl || "");
+  const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif));base64,([a-zA-Z0-9+/=]+)$/i.exec(photo.dataUrl || "");
   if (!match) return res.status(415).send("Unsupported image data");
-  res.setHeader("Content-Type", match[1]);
-  res.setHeader("Cache-Control", "no-cache, must-revalidate");
+  const isImmutableVersioned =
+    Boolean(photo.imageVersion) &&
+    typeof req.query.v === "string" &&
+    req.query.v === String(photo.imageVersion);
+  res.setHeader("Content-Type", match[1].toLowerCase());
+  res.setHeader(
+    "Cache-Control",
+    isImmutableVersioned ? "public, max-age=31536000, immutable" : "no-cache, must-revalidate",
+  );
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.send(Buffer.from(match[2], "base64"));
 }));
@@ -1479,84 +1575,78 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
     if (typeof localPhotoId === "string" && localPhotoId.length > 128) {
       return res.status(400).json({ error: "Mã ảnh cục bộ không hợp lệ" });
     }
-    const existingPhoto = typeof localPhotoId === "string"
-      ? cloudStore.photos.find((photo) => photo.ownerUserId === user.id && photo.localPhotoId === localPhotoId)
-      : undefined;
-    if (existingPhoto) {
-      if (existingPhoto.status !== "approved") {
-        existingPhoto.status = "approved";
-        await saveStore();
+    if (!mongoCollections) throw new Error("MongoDB storage is not initialized.");
+    const role = user.role;
+    let insertedPhotoId: string | null = null;
+    try {
+      const outcome = await withStoreMutation(async () => {
+        const existingPhoto = typeof localPhotoId === "string"
+          ? cloudStore.photos.find((photo) => photo.ownerUserId === user.id && photo.localPhotoId === localPhotoId)
+          : undefined;
+        if (existingPhoto) {
+          let changed = false;
+          if (existingPhoto.status !== "approved") {
+            existingPhoto.status = "approved";
+            changed = true;
+          }
+          return { kind: "duplicate" as const, photo: existingPhoto, changed };
+        }
+        if (storagePoseKey.startsWith("category-gallery:v3:")) {
+          const galleryImages = cloudStore.customCategories.find((item) => item?.kind === "categoryGallery" && item.galleryKey === storagePoseKey)?.images;
+          const reservedImageCount = Array.isArray(galleryImages) ? galleryImages.filter((image: any) => !image.photoId).length : 0;
+          const uploadedImageCount = cloudStore.photos.filter((photo) => photo.poseKey === storagePoseKey).length;
+          if (reservedImageCount + uploadedImageCount >= 100) {
+            return { kind: "limit" as const, changed: false };
+          }
+        }
+
+        const newPhoto: CloudPhotoItem = {
+          id: `cloud_photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+          ownerUserId: user.id,
+          localPhotoId: typeof localPhotoId === "string" ? localPhotoId : undefined,
+          poseKey: storagePoseKey,
+          note: note || "",
+          uploadedBy: user.name || uploadedBy || "Thành viên",
+          uploaderRole: role,
+          status: "approved",
+          createdAt: Date.now(),
+        };
+
+        const photoDocument: CloudPhotoDocument = { ...newPhoto, dataUrl };
+        await mongoCollections!.photos.insertOne({ ...photoDocument, _id: photoDocument.id });
+        insertedPhotoId = photoDocument.id;
+        cloudStore.photos.unshift(newPhoto);
+        if (storagePoseKey.startsWith("category-gallery:v3:")) {
+          const [, , section, categoryId] = storagePoseKey.split(":");
+          const galleryId = `category-gallery:${section}:${categoryId}`;
+          let gallery = cloudStore.customCategories.find((item) => item?.id === galleryId);
+          if (!gallery) {
+            gallery = { id: galleryId, kind: "categoryGallery", section, categoryId, galleryKey: storagePoseKey, images: [] };
+            cloudStore.customCategories.push(gallery);
+          }
+          gallery.images ||= [];
+          gallery.images = appendGalleryPhotoReferences(gallery.images, [newPhoto], storagePoseKey);
+        }
+        return { kind: "created" as const, photo: newPhoto, changed: true };
+      }, { shouldPersist: (result) => result.changed });
+
+      if (outcome.kind === "duplicate") {
+        return res.json({ success: true, photo: outcome.photo, duplicate: true });
       }
-      return res.json({ success: true, photo: existingPhoto, duplicate: true });
-    }
-    if (storagePoseKey.startsWith("category-gallery:v3:")) {
-      const galleryImages = cloudStore.customCategories.find((item) => item?.kind === "categoryGallery" && item.galleryKey === storagePoseKey)?.images;
-      const reservedImageCount = Array.isArray(galleryImages) ? galleryImages.filter((image: any) => !image.photoId).length : 0;
-      const uploadedImageCount = cloudStore.photos.filter((photo) => photo.poseKey === storagePoseKey).length;
-      if (reservedImageCount + uploadedImageCount >= 100) {
+      if (outcome.kind === "limit") {
         return res.status(409).json({ error: "Danh mục đã đạt giới hạn 100 ảnh. Hãy xóa bớt ảnh trước khi thêm." });
       }
-    }
-
-    const role = user.role;
-
-    const newPhoto: CloudPhotoItem = {
-      id: `cloud_photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
-      ownerUserId: user.id,
-      localPhotoId: typeof localPhotoId === "string" ? localPhotoId : undefined,
-      poseKey: storagePoseKey,
-      note: note || "",
-      uploadedBy: user.name || uploadedBy || "Thành viên",
-      uploaderRole: role,
-      status: "approved",
-      createdAt: Date.now(),
-    };
-
-    if (!mongoCollections) throw new Error("MongoDB storage is not initialized.");
-    const photoDocument: CloudPhotoDocument = { ...newPhoto, dataUrl };
-    let insertAttempted = false;
-    let photoAddedToMemory = false;
-    let gallery: any;
-    let createdGallery = false;
-    let previousGalleryImages: any[] | undefined;
-    try {
-      insertAttempted = true;
-      await mongoCollections.photos.insertOne({ ...photoDocument, _id: photoDocument.id });
-      cloudStore.photos.unshift(newPhoto);
-      photoAddedToMemory = true;
-      if (storagePoseKey.startsWith("category-gallery:v3:")) {
-        const [, , section, categoryId] = storagePoseKey.split(":");
-        const galleryId = `category-gallery:${section}:${categoryId}`;
-        gallery = cloudStore.customCategories.find((item) => item?.id === galleryId);
-        if (!gallery) {
-          gallery = { id: galleryId, kind: "categoryGallery", section, categoryId, galleryKey: storagePoseKey, images: [] };
-          cloudStore.customCategories.push(gallery);
-          createdGallery = true;
-        } else {
-          previousGalleryImages = Array.isArray(gallery.images) ? [...gallery.images] : undefined;
-        }
-        gallery.images ||= [];
-        gallery.images = appendGalleryPhotoReferences(gallery.images, [newPhoto], storagePoseKey);
-      }
-      await saveStore();
+      res.json({ success: true, photo: outcome.photo });
     } catch (error) {
-      if (photoAddedToMemory) cloudStore.photos = cloudStore.photos.filter((photo) => photo.id !== newPhoto.id);
-      if (createdGallery) {
-        cloudStore.customCategories = cloudStore.customCategories.filter((item) => item !== gallery);
-      } else if (gallery) {
-        gallery.images = previousGalleryImages;
-      }
-      if (insertAttempted) {
+      if (insertedPhotoId) {
         try {
-          await mongoCollections.photos.deleteOne({ _id: newPhoto.id });
+          await mongoCollections.photos.deleteOne({ _id: insertedPhotoId });
         } catch (rollbackError) {
-          console.error("[MongoDB] Failed to roll back uploaded photo document", { photoId: newPhoto.id, error: rollbackError });
+          console.error("[MongoDB] Failed to roll back uploaded photo document", { photoId: insertedPhotoId, error: rollbackError });
         }
       }
       throw error;
     }
-
-    res.json({ success: true, photo: newPhoto });
   } catch (err: any) {
     if (isMongoDocumentTooLargeError(err)) {
       return res.status(413).json({ error: PHOTO_TOO_LARGE_ERROR });
@@ -1577,8 +1667,9 @@ app.post("/api/cloud/add-pose", asyncRoute(async (req, res) => {
       return res.status(400).json({ error: "Thiếu dữ liệu tư thế" });
     }
 
-    cloudStore.customPoses.unshift({ section, categoryId, pose });
-    await saveStore();
+    await withStoreMutation(() => {
+      cloudStore.customPoses.unshift({ section, categoryId, pose });
+    });
 
     res.json({ success: true });
   } catch (err: any) {
@@ -1609,8 +1700,9 @@ app.post("/api/cloud/admin/change-pin", asyncRoute(async (req, res) => {
   if (typeof newPin !== "string" || newPin.trim().length < 12) {
     return res.status(400).json({ error: "Mã PIN mới phải từ 12 ký tự trở lên" });
   }
-  cloudStore.adminPin = hashPassword(newPin.trim());
-  await saveStore();
+  await withStoreMutation(() => {
+    cloudStore.adminPin = hashPassword(newPin.trim());
+  });
   res.json({ success: true, message: "Đã cập nhật mã PIN Admin thành công" });
 }));
 
@@ -1626,20 +1718,32 @@ app.post("/api/cloud/admin/recompress-photos", asyncRoute(async (req, res) => {
     return res.status(400).json({ success: false, error: "Tham số không hợp lệ; maxEdge phải là 1200 và quality phải là 75" });
   }
 
-  const report = { scanned: 0, recompressed: 0, skipped: 0, failed: 0, originalBytes: 0, compressedBytes: 0, items: [] as Array<{ id: string; originalBytes: number; compressedBytes: number; status: string }> };
+  const report = { scanned: 0, recompressed: 0, skipped: 0, failed: 0, originalBytes: 0, compressedBytes: 0, items: [] as Array<{ id: string; originalBytes: number; compressedBytes: number; status: string; mime?: string; width?: number; height?: number; dataUrlLength: number; hadWhitespace: boolean }> };
+  const updatedImageVersions = new Map<string, number>();
   const cursor = mongoCollections.photos.find({}, { projection: { _id: 1, dataUrl: 1 } }).batchSize(1);
   for await (const document of cursor) {
     report.scanned += 1;
     const dataUrl = typeof document.dataUrl === "string" ? document.dataUrl : "";
-    const match = /^data:image\/([a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=]+)$/.exec(dataUrl);
+    const commaIndex = dataUrl.indexOf(",");
+    const normalizedHeader = commaIndex >= 0 ? dataUrl.slice(0, commaIndex).trim().replace(/\s+/g, "") : "";
+    const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64$/i.exec(normalizedHeader);
+    const normalizedBase64 = match && commaIndex >= 0 ? dataUrl.slice(commaIndex + 1).replace(/\s+/g, "").trim() : "";
+    const validBase64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(normalizedBase64);
+    const hadWhitespace = /\s/.test(dataUrl);
     if (!match) {
       report.failed += 1;
-      report.items.push({ id: String(document._id), originalBytes: 0, compressedBytes: 0, status: "invalid-image" });
+      report.items.push({ id: String(document._id), originalBytes: 0, compressedBytes: 0, status: dataUrl ? "invalid-data-url-prefix" : "missing-data-url", mime: dataUrl.match(/^\s*data:([^;,\s]+)/i)?.[1], dataUrlLength: dataUrl.length, hadWhitespace: /\s/.test(dataUrl) });
       continue;
     }
-    const original = Buffer.from(match[2], "base64");
+    if (!validBase64 || !normalizedBase64) {
+      report.failed += 1;
+      report.items.push({ id: String(document._id), originalBytes: 0, compressedBytes: 0, status: "invalid-base64", mime: match[1], dataUrlLength: dataUrl.length, hadWhitespace });
+      continue;
+    }
+    const original = Buffer.from(normalizedBase64, "base64");
     report.originalBytes += original.byteLength;
     try {
+      const sourceMetadata = await sharp(original, { failOn: "none" }).metadata();
       const compressed = await sharp(original, { failOn: "none" })
         .rotate()
         .flatten({ background: "#ffffff" })
@@ -1649,28 +1753,45 @@ app.post("/api/cloud/admin/recompress-photos", asyncRoute(async (req, res) => {
       if (compressed.byteLength > original.byteLength * 0.8) {
         report.skipped += 1;
         report.compressedBytes += original.byteLength;
-        report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: original.byteLength, status: "under-20-percent-savings" });
+        report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: original.byteLength, status: "under-20-percent-savings", mime: match[1], width: sourceMetadata.width, height: sourceMetadata.height, dataUrlLength: dataUrl.length, hadWhitespace });
         continue;
       }
-      report.compressedBytes += compressed.byteLength;
-      report.recompressed += 1;
-      report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: compressed.byteLength, status: dryRun ? "would-recompress" : "recompressed" });
       if (!dryRun) {
         const imageVersion = Date.now();
-        await mongoCollections.photos.updateOne(
+        const updateResult = await mongoCollections.photos.updateOne(
           { _id: document._id, dataUrl },
           { $set: { dataUrl: `data:image/jpeg;base64,${compressed.toString("base64")}`, imageVersion } },
         );
-        const metadata = cloudStore.photos.find((photo) => photo.id === String(document._id));
-        if (metadata) metadata.imageVersion = imageVersion;
+        if (updateResult.matchedCount === 0) {
+          report.skipped += 1;
+          report.compressedBytes += original.byteLength;
+          report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: original.byteLength, status: "changed-during-processing", mime: match[1], width: sourceMetadata.width, height: sourceMetadata.height, dataUrlLength: dataUrl.length, hadWhitespace });
+          continue;
+        }
+        updatedImageVersions.set(String(document._id), imageVersion);
       }
+      report.compressedBytes += compressed.byteLength;
+      report.recompressed += 1;
+      report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: compressed.byteLength, status: dryRun ? "would-recompress" : "recompressed", mime: match[1], width: sourceMetadata.width, height: sourceMetadata.height, dataUrlLength: dataUrl.length, hadWhitespace });
     } catch (error) {
       report.failed += 1;
       report.compressedBytes += original.byteLength;
-      report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: 0, status: error instanceof Error ? error.message : "compression-failed" });
+      report.items.push({ id: String(document._id), originalBytes: original.byteLength, compressedBytes: original.byteLength, status: error instanceof Error ? error.message : "compression-failed", mime: match[1], dataUrlLength: dataUrl.length, hadWhitespace });
     }
   }
-  if (!dryRun && report.recompressed > 0) await saveStore();
+  if (!dryRun && updatedImageVersions.size > 0) {
+    await withStoreMutation(() => {
+      let changed = false;
+      for (const [photoId, imageVersion] of updatedImageVersions) {
+        const metadata = cloudStore.photos.find((photo) => photo.id === photoId);
+        if (metadata) {
+          metadata.imageVersion = imageVersion;
+          changed = true;
+        }
+      }
+      return changed;
+    }, { shouldPersist: (changed) => changed });
+  }
   res.json({ success: true, dryRun, ...report, savedBytes: report.originalBytes - report.compressedBytes });
 }));
 
@@ -1731,32 +1852,34 @@ app.delete("/api/cloud/category/:id", asyncRoute(async (req, res) => {
   const topic = getTopicDeleteRequest({ ...req.body, categoryId: req.params.id });
   if (!topic) return res.status(400).json({ success: false, error: "Thông tin chủ đề cần xóa không hợp lệ" });
 
-  const poseKeys = new Set(topic.poseKeys);
-  const removed = {
-    photos: cloudStore.photos.filter((photo) => poseKeys.has(photo.poseKey)).length,
-    customPoses: cloudStore.customPoses.filter((item) =>
-      (item.section === topic.section && item.categoryId === topic.categoryId) || poseKeys.has(item.pose?.id)
-    ).length,
-    records: cloudStore.records.filter((record) =>
-      isTopicOwnedRecord(record, topic.section, topic.categoryId, poseKeys)
-    ).length,
-  };
-  cloudStore.photos = cloudStore.photos.filter((photo) => !poseKeys.has(photo.poseKey));
-  cloudStore.customPoses = cloudStore.customPoses.filter((item) =>
-    !((item.section === topic.section && item.categoryId === topic.categoryId) || poseKeys.has(item.pose?.id))
-  );
-  cloudStore.customCategories = cloudStore.customCategories.filter((category) => category?.id !== topic.categoryId &&
-    category?.id !== `category-gallery:${topic.section}:${topic.categoryId}` &&
-    !(category?.kind === "userCategory" && category.section === topic.section && category.categoryId === topic.categoryId) &&
-    !(category?.kind === "libraryRename" && category.section === topic.section && category.categoryId === topic.categoryId));
-  cloudStore.records = cloudStore.records.filter((record) =>
-    !isTopicOwnedRecord(record, topic.section, topic.categoryId, poseKeys)
-  );
-  const priorDeletion = cloudStore.deletedCategories.find((item) => item.section === topic.section && item.categoryId === topic.categoryId);
-  if (priorDeletion) priorDeletion.poseKeys = [...new Set([...priorDeletion.poseKeys, ...topic.poseKeys])];
-  else cloudStore.deletedCategories.push({ ...topic, poseKeys: [...poseKeys] });
+  const removed = await withStoreMutation(() => {
+    const poseKeys = new Set(topic.poseKeys);
+    const counts = {
+      photos: cloudStore.photos.filter((photo) => poseKeys.has(photo.poseKey)).length,
+      customPoses: cloudStore.customPoses.filter((item) =>
+        (item.section === topic.section && item.categoryId === topic.categoryId) || poseKeys.has(item.pose?.id)
+      ).length,
+      records: cloudStore.records.filter((record) =>
+        isTopicOwnedRecord(record, topic.section, topic.categoryId, poseKeys)
+      ).length,
+    };
+    cloudStore.photos = cloudStore.photos.filter((photo) => !poseKeys.has(photo.poseKey));
+    cloudStore.customPoses = cloudStore.customPoses.filter((item) =>
+      !((item.section === topic.section && item.categoryId === topic.categoryId) || poseKeys.has(item.pose?.id))
+    );
+    cloudStore.customCategories = cloudStore.customCategories.filter((category) => category?.id !== topic.categoryId &&
+      category?.id !== `category-gallery:${topic.section}:${topic.categoryId}` &&
+      !(category?.kind === "userCategory" && category.section === topic.section && category.categoryId === topic.categoryId) &&
+      !(category?.kind === "libraryRename" && category.section === topic.section && category.categoryId === topic.categoryId));
+    cloudStore.records = cloudStore.records.filter((record) =>
+      !isTopicOwnedRecord(record, topic.section, topic.categoryId, poseKeys)
+    );
+    const priorDeletion = cloudStore.deletedCategories.find((item) => item.section === topic.section && item.categoryId === topic.categoryId);
+    if (priorDeletion) priorDeletion.poseKeys = [...new Set([...priorDeletion.poseKeys, ...topic.poseKeys])];
+    else cloudStore.deletedCategories.push({ ...topic, poseKeys: [...poseKeys] });
+    return counts;
+  }, { allowEmptyCollections: new Set(["photos", "customPoses", "customCategories", "records"]) });
 
-  await saveStore();
   res.json({ success: true, removed });
 }));
 
@@ -1772,34 +1895,40 @@ app.post("/api/cloud/library/rename", asyncRoute(async (req, res) => {
   if (kind === "category" && categoryId === UNCATEGORIZED_CATEGORY_ID) {
     return res.status(400).json({ success: false, error: "Danh mục Chưa phân loại là danh mục hệ thống và không thể đổi tên." });
   }
-  const nextLabel = label.trim();
-  const renameKey = `rename:${kind}:${section}:${categoryId || ""}:${poseId || ""}`;
-  const overrides = cloudStore.customCategories.filter((item) => item?.kind === "libraryRename");
-  const sectionCategories = section === "kyyeu" ? INITIAL_DATA_KYYEU : INITIAL_DATA_CANHAN;
-  let siblingNames: string[] = [];
-  if (kind === "section") {
-    siblingNames = overrides.filter((item) => item.kind === "libraryRename" && item.targetKind === "section" && item.section !== section).map((item) => item.label);
-    siblingNames.push(section === "kyyeu" ? "Concept & Bối Cảnh" : "Kỷ Yếu");
-  } else if (kind === "category") {
-    siblingNames = sectionCategories.filter((item) => item.id !== categoryId).map((item) =>
-      overrides.find((entry) => entry.targetKind === "category" && entry.section === section && entry.categoryId === item.id)?.label || item.label);
-    const customSiblings = cloudStore.customCategories.filter((item) => item?.section === section && item?.kind !== "libraryRename" && item?.id !== categoryId);
-    siblingNames.push(...customSiblings.map((item) => item.label));
-  } else {
-    const category = sectionCategories.find((item) => item.id === categoryId);
-    siblingNames = category?.poses.filter((pose) => pose.id !== poseId).map((pose) =>
-      overrides.find((entry) => entry.targetKind === "pose" && entry.section === section && entry.categoryId === categoryId && entry.poseId === pose.id)?.label || pose.title) || [];
-    siblingNames.push(...cloudStore.customPoses.filter((item) => item.section === section && item.categoryId === categoryId && item.pose?.id !== poseId).map((item) => item.pose?.title).filter(Boolean));
-  }
-  if (siblingNames.some((name) => String(name).trim().toLocaleLowerCase("vi-VN") === nextLabel.toLocaleLowerCase("vi-VN"))) {
+  const renameOutcome = await withStoreMutation(() => {
+    const nextLabel = label.trim();
+    const renameKey = `rename:${kind}:${section}:${categoryId || ""}:${poseId || ""}`;
+    const overrides = cloudStore.customCategories.filter((item) => item?.kind === "libraryRename");
+    const sectionCategories = section === "kyyeu" ? INITIAL_DATA_KYYEU : INITIAL_DATA_CANHAN;
+    let siblingNames: string[] = [];
+    if (kind === "section") {
+      siblingNames = overrides.filter((item) => item.kind === "libraryRename" && item.targetKind === "section" && item.section !== section).map((item) => item.label);
+      siblingNames.push(section === "kyyeu" ? "Concept & Bối Cảnh" : "Kỷ Yếu");
+    } else if (kind === "category") {
+      siblingNames = sectionCategories.filter((item) => item.id !== categoryId).map((item) =>
+        overrides.find((entry) => entry.targetKind === "category" && entry.section === section && entry.categoryId === item.id)?.label || item.label);
+      const customSiblings = cloudStore.customCategories.filter((item) => item?.section === section && item?.kind !== "libraryRename" && item?.id !== categoryId);
+      siblingNames.push(...customSiblings.map((item) => item.label));
+    } else {
+      const category = sectionCategories.find((item) => item.id === categoryId);
+      siblingNames = category?.poses.filter((pose) => pose.id !== poseId).map((pose) =>
+        overrides.find((entry) => entry.targetKind === "pose" && entry.section === section && entry.categoryId === categoryId && entry.poseId === pose.id)?.label || pose.title) || [];
+      siblingNames.push(...cloudStore.customPoses.filter((item) => item.section === section && item.categoryId === categoryId && item.pose?.id !== poseId).map((item) => item.pose?.title).filter(Boolean));
+    }
+    if (siblingNames.some((name) => String(name).trim().toLocaleLowerCase("vi-VN") === nextLabel.toLocaleLowerCase("vi-VN"))) {
+      return { conflict: true as const };
+    }
+    const override = { id: renameKey, kind: "libraryRename", targetKind: kind, section, categoryId, poseId, label: nextLabel, updatedAt: Date.now() };
+    const existingIndex = cloudStore.customCategories.findIndex((item) => item?.id === renameKey);
+    if (existingIndex >= 0) cloudStore.customCategories[existingIndex] = override;
+    else cloudStore.customCategories.push(override);
+    return { conflict: false as const, rename: override };
+  }, { shouldPersist: (result) => !result.conflict });
+
+  if (renameOutcome.conflict) {
     return res.status(409).json({ success: false, error: "Tên này đã được sử dụng trong cùng cấp." });
   }
-  const override = { id: renameKey, kind: "libraryRename", targetKind: kind, section, categoryId, poseId, label: nextLabel, updatedAt: Date.now() };
-  const existingIndex = cloudStore.customCategories.findIndex((item) => item?.id === renameKey);
-  if (existingIndex >= 0) cloudStore.customCategories[existingIndex] = override;
-  else cloudStore.customCategories.push(override);
-  await saveStore();
-  return res.json({ success: true, rename: override });
+  return res.json({ success: true, rename: renameOutcome.rename });
 }));
 
 app.post("/api/cloud/categories/republish", asyncRoute(async (req, res) => {
@@ -1810,7 +1939,7 @@ app.post("/api/cloud/categories/republish", asyncRoute(async (req, res) => {
     return res.status(400).json({ success: false, error: "Danh sách danh mục không hợp lệ." });
   }
   const builtInIds = new Set([...INITIAL_DATA_KYYEU, ...INITIAL_DATA_CANHAN].map((category) => category.id));
-  let upserted = 0;
+  const validatedEntries: Array<{ section: "kyyeu" | "canhan"; category: any }> = [];
   for (const [section, categories] of [["kyyeu", kyyeu], ["canhan", canhan]] as const) {
     for (const category of categories) {
       if (!category || typeof category !== "object" || Array.isArray(category) ||
@@ -1822,6 +1951,12 @@ app.post("/api/cloud/categories/republish", asyncRoute(async (req, res) => {
         return res.status(400).json({ success: false, error: "Có danh mục không hợp lệ hoặc quá lớn." });
       }
       if (builtInIds.has(category.id) || category.id === UNCATEGORIZED_CATEGORY_ID) continue;
+      validatedEntries.push({ section, category });
+    }
+  }
+  const upserted = await withStoreMutation(() => {
+    let count = 0;
+    for (const { section, category } of validatedEntries) {
       const id = `user-category:${section}:${category.id}`;
       const existing = cloudStore.customCategories.find((item) => item?.id === id && item?.kind === "userCategory");
       const entry = createCloudCategoryEntry(section, category, admin.id, existing);
@@ -1831,10 +1966,10 @@ app.post("/api/cloud/categories/republish", asyncRoute(async (req, res) => {
       } else {
         cloudStore.customCategories.push(entry);
       }
-      upserted++;
+      count++;
     }
-  }
-  await saveStore();
+    return count;
+  }, { shouldPersist: (count) => count > 0 });
   return res.json({ success: true, upserted });
 }));
 
@@ -1845,18 +1980,20 @@ app.delete("/api/cloud/pose/:id", asyncRoute(async (req, res) => {
   if (!(["kyyeu", "canhan"] as string[]).includes(section) || typeof categoryId !== "string" || !categoryId || !poseKey || poseKey.length > 256) {
     return res.status(400).json({ success: false, error: "Thông tin dáng cần xóa không hợp lệ." });
   }
-  const photoIds = cloudStore.photos.filter((photo) => photo.poseKey === poseKey).map((photo) => photo.id);
-  const removed = { photos: photoIds.length, customPoses: cloudStore.customPoses.filter((item) => item.pose?.id === poseKey).length };
-  cloudStore.photos = cloudStore.photos.filter((photo) => photo.poseKey !== poseKey);
-  cloudStore.customPoses = cloudStore.customPoses.filter((item) => item.pose?.id !== poseKey);
-  cloudStore.records = cloudStore.records.filter((record) => {
-    const data = record.data || {};
-    if ((record.type === "favorite" || record.type === "savedPose") && data.poseKey === poseKey) return false;
-    return !(record.type === "setting" && data.sectionKey === section && data.kind === "pose" && data.targetId === poseKey);
-  });
-  cloudStore.customCategories = cloudStore.customCategories.filter((item) => item?.id !== `rename:pose:${section}:${categoryId}:${poseKey}`);
-  if (!cloudStore.deletedPoseKeys.includes(poseKey)) cloudStore.deletedPoseKeys.push(poseKey);
-  await saveStore();
+  const removed = await withStoreMutation(() => {
+    const photoIds = cloudStore.photos.filter((photo) => photo.poseKey === poseKey).map((photo) => photo.id);
+    const counts = { photos: photoIds.length, customPoses: cloudStore.customPoses.filter((item) => item.pose?.id === poseKey).length };
+    cloudStore.photos = cloudStore.photos.filter((photo) => photo.poseKey !== poseKey);
+    cloudStore.customPoses = cloudStore.customPoses.filter((item) => item.pose?.id !== poseKey);
+    cloudStore.records = cloudStore.records.filter((record) => {
+      const data = record.data || {};
+      if ((record.type === "favorite" || record.type === "savedPose") && data.poseKey === poseKey) return false;
+      return !(record.type === "setting" && data.sectionKey === section && data.kind === "pose" && data.targetId === poseKey);
+    });
+    cloudStore.customCategories = cloudStore.customCategories.filter((item) => item?.id !== `rename:pose:${section}:${categoryId}:${poseKey}`);
+    if (!cloudStore.deletedPoseKeys.includes(poseKey)) cloudStore.deletedPoseKeys.push(poseKey);
+    return counts;
+  }, { allowEmptyCollections: new Set(["photos", "customPoses", "customCategories", "records"]) });
   return res.json({ success: true, removed });
 }));
 
@@ -1864,25 +2001,20 @@ app.delete("/api/cloud/pose/:id", asyncRoute(async (req, res) => {
 app.delete("/api/cloud/photo/:id", asyncRoute(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const { id } = req.params;
-  const initialLen = cloudStore.photos.length;
-  cloudStore.photos = cloudStore.photos.filter((p) => p.id !== id);
-  if (cloudStore.photos.length !== initialLen) {
-    for (const gallery of cloudStore.customCategories) {
-      if (gallery?.kind === "categoryGallery" && Array.isArray(gallery.images)) {
-        gallery.images = gallery.images.filter((image: any) => image.photoId !== id);
+  await withStoreMutation(() => {
+    const initialLen = cloudStore.photos.length;
+    cloudStore.photos = cloudStore.photos.filter((p) => p.id !== id);
+    if (cloudStore.photos.length !== initialLen) {
+      for (const gallery of cloudStore.customCategories) {
+        if (gallery?.kind === "categoryGallery" && Array.isArray(gallery.images)) {
+          gallery.images = gallery.images.filter((image: any) => image.photoId !== id);
+        }
       }
+      recordDeletedPhotoId(id);
+      return true;
     }
-    await saveStore();
-  }
-  res.json({ success: true });
-}));
-
-// 8. Delete Custom Pose from Cloud Drive (STRICTLY REQUIRES ADMIN)
-app.delete("/api/cloud/pose/:id", asyncRoute(async (req, res) => {
-  if (!requireAdmin(req, res)) return;
-  const { id } = req.params;
-  cloudStore.customPoses = cloudStore.customPoses.filter((cp) => cp.pose.id !== id);
-  await saveStore();
+    return false;
+  }, { shouldPersist: (changed) => changed, allowEmptyCollections: new Set(["photos"]) });
   res.json({ success: true });
 }));
 
@@ -1962,7 +2094,7 @@ app.post("/api/user/sync", asyncRoute(async (req, res) => {
   try {
     const user = requireUser(req, res);
     if (!user) return;
-    const { userId: requestedUserId, records } = req.body;
+    const { userId: requestedUserId, records, clientTime } = req.body;
     if (requestedUserId && requestedUserId !== user.id) {
       return res.status(403).json({ success: false, error: "Không có quyền đồng bộ dữ liệu tài khoản khác" });
     }
@@ -1977,53 +2109,62 @@ app.post("/api/user/sync", asyncRoute(async (req, res) => {
     }
     const userId = user.id;
 
-    if (!cloudStore.records) {
-      cloudStore.records = [];
-    }
+    const { conflicts, accepted, updatedCount, serverNow } = await withStoreMutation(() => {
+      if (!cloudStore.records) {
+        cloudStore.records = [];
+      }
 
-    const conflicts: UserCloudRecord[] = [];
-    let updatedCount = 0;
+      const now = Date.now();
+      const parsedClientTime = typeof clientTime === "number" && Number.isFinite(clientTime) ? clientTime : undefined;
+      const syncConflicts: UserCloudRecord[] = [];
+      const acceptedRecords: Array<{ id: string; updatedAt: number }> = [];
+      let count = 0;
 
-    for (const incoming of records as UserCloudRecord[]) {
-      const existingIdx = cloudStore.records.findIndex(
-        (r) => r.id === incoming.id && r.userId === userId
-      );
+      for (const incoming of records as UserCloudRecord[]) {
+        const resolvedUpdatedAt = resolveServerLwwTimestamp(incoming.updatedAt, now, parsedClientTime);
+        const existingIdx = cloudStore.records.findIndex(
+          (r) => r.id === incoming.id && r.userId === userId
+        );
 
-      if (existingIdx >= 0) {
-        const existing = cloudStore.records[existingIdx];
-        // Last-Write-Wins: compare updatedAt
-        if (incoming.updatedAt >= existing.updatedAt) {
-          const acceptedRecord = {
+        if (existingIdx >= 0) {
+          const existing = cloudStore.records[existingIdx];
+          // Last-Write-Wins: compare server-normalized updatedAt
+          if (resolvedUpdatedAt >= existing.updatedAt) {
+            const acceptedRecord: UserCloudRecord = {
+              ...incoming,
+              userId,
+              updatedAt: resolvedUpdatedAt,
+            };
+            cloudStore.records[existingIdx] = acceptedRecord;
+            applyCloudCategoryRecord(acceptedRecord, user);
+            acceptedRecords.push({ id: acceptedRecord.id, updatedAt: acceptedRecord.updatedAt });
+            count++;
+          } else {
+            // Conflict: existing on server is newer
+            syncConflicts.push(existing);
+          }
+        } else {
+          const acceptedRecord: UserCloudRecord = {
             ...incoming,
             userId,
+            updatedAt: resolvedUpdatedAt,
           };
-          cloudStore.records[existingIdx] = acceptedRecord;
+          cloudStore.records.push(acceptedRecord);
           applyCloudCategoryRecord(acceptedRecord, user);
-          updatedCount++;
-        } else {
-          // Conflict: existing on server is newer
-          conflicts.push(existing);
+          acceptedRecords.push({ id: acceptedRecord.id, updatedAt: acceptedRecord.updatedAt });
+          count++;
         }
-      } else {
-        const acceptedRecord = {
-          ...incoming,
-          userId,
-        };
-        cloudStore.records.push(acceptedRecord);
-        applyCloudCategoryRecord(acceptedRecord, user);
-        updatedCount++;
       }
-    }
 
-    if (updatedCount > 0) {
-      await saveStore();
-    }
+      return { conflicts: syncConflicts, accepted: acceptedRecords, updatedCount: count, serverNow: now };
+    }, { shouldPersist: (result) => result.updatedCount > 0 });
 
     res.json({
       success: true,
       updatedCount,
+      accepted,
       conflicts,
-      serverTime: Date.now(),
+      serverTime: serverNow,
     });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
@@ -2046,7 +2187,8 @@ app.post("/api/user/record", asyncRoute(async (req, res) => {
       });
       return;
     }
-    const record = req.body as UserCloudRecord;
+    const rawBody = req.body as UserCloudRecord & { clientTime?: unknown };
+    const { clientTime: rawClientTime, ...record } = rawBody;
     if (!isValidUserCloudRecord(record)) {
       console.warn("[User Record Sync] Rejected invalid or oversized record", recordLogContext);
       return res.status(400).json({ success: false, error: "Dữ liệu record không hợp lệ" });
@@ -2056,38 +2198,43 @@ app.post("/api/user/record", asyncRoute(async (req, res) => {
       return res.status(403).json({ success: false, error: "Không có quyền sửa dữ liệu tài khoản khác" });
     }
     record.userId = user.id;
+    const parsedClientTime = typeof rawClientTime === "number" && Number.isFinite(rawClientTime) ? rawClientTime : undefined;
 
-    if (!cloudStore.records) {
-      cloudStore.records = [];
-    }
-
-    const existingIdx = cloudStore.records.findIndex(
-      (r) => r.id === record.id && r.userId === record.userId
-    );
-
-    const now = Date.now();
-    const itemToSave: UserCloudRecord = {
-      ...record,
-      updatedAt: record.updatedAt || now,
-      createdAt: record.createdAt || now,
-    };
-    let operation: "inserted" | "updated" | "ignored_older" = "inserted";
-
-    if (existingIdx >= 0) {
-      const existing = cloudStore.records[existingIdx];
-      if (itemToSave.updatedAt >= existing.updatedAt) {
-        cloudStore.records[existingIdx] = itemToSave;
-        applyCloudCategoryRecord(itemToSave, user);
-        await saveStore();
-        operation = "updated";
-      } else {
-        operation = "ignored_older";
+    const { itemToSave, operation } = await withStoreMutation(() => {
+      if (!cloudStore.records) {
+        cloudStore.records = [];
       }
-    } else {
-      cloudStore.records.push(itemToSave);
-      applyCloudCategoryRecord(itemToSave, user);
-      await saveStore();
-    }
+
+      const existingIdx = cloudStore.records.findIndex(
+        (r) => r.id === record.id && r.userId === record.userId
+      );
+
+      const now = Date.now();
+      const resolvedUpdatedAt = resolveServerLwwTimestamp(record.updatedAt, now, parsedClientTime);
+      const nextItem: UserCloudRecord = {
+        ...record,
+        updatedAt: resolvedUpdatedAt,
+        createdAt: record.createdAt || now,
+      };
+      let op: "inserted" | "updated" | "ignored_older" = "inserted";
+
+      if (existingIdx >= 0) {
+        const existing = cloudStore.records[existingIdx];
+        if (nextItem.updatedAt >= existing.updatedAt) {
+          cloudStore.records[existingIdx] = nextItem;
+          applyCloudCategoryRecord(nextItem, user);
+          op = "updated";
+        } else {
+          op = "ignored_older";
+          return { itemToSave: existing, operation: op };
+        }
+      } else {
+        cloudStore.records.push(nextItem);
+        applyCloudCategoryRecord(nextItem, user);
+      }
+
+      return { itemToSave: nextItem, operation: op };
+    }, { shouldPersist: (result) => result.operation !== "ignored_older" });
 
     console.info("[User Record Sync] Record request completed", {
       ...recordLogContext,
@@ -2116,18 +2263,16 @@ app.delete("/api/user/record/:id", asyncRoute(async (req, res) => {
       return res.status(403).json({ success: false, error: "Không có quyền xóa dữ liệu tài khoản khác" });
     }
 
-    if (!cloudStore.records) {
-      cloudStore.records = [];
-    }
-
-    const initialLen = cloudStore.records.length;
-    cloudStore.records = cloudStore.records.filter(
-      (r) => !(r.id === id && r.userId === user.id)
-    );
-
-    if (cloudStore.records.length !== initialLen) {
-      await saveStore();
-    }
+    await withStoreMutation(() => {
+      if (!cloudStore.records) {
+        cloudStore.records = [];
+      }
+      const initialLen = cloudStore.records.length;
+      cloudStore.records = cloudStore.records.filter(
+        (r) => !(r.id === id && r.userId === user.id)
+      );
+      return cloudStore.records.length !== initialLen;
+    }, { shouldPersist: (changed) => changed, allowEmptyCollections: new Set(["records"]) });
 
     res.json({ success: true });
   } catch (err: any) {

@@ -2,6 +2,7 @@ import { UserCloudRecord, CloudRecordType, UserCloudSyncResponse } from "../type
 import { UserAccount } from "../types";
 import { getCurrentUser, refreshCurrentUserSession } from "../utils/userAuth";
 import { serverUrl } from "./apiUrl";
+import { safeSetLocalStorage } from "../utils/safeStorage";
 
 const LOCAL_RECORDS_KEY_PREFIX = "posing_art_cloud_cache_";
 const OFFLINE_QUEUE_KEY = "posing_art_offline_sync_queue";
@@ -73,11 +74,7 @@ export function getLocalCachedRecords(userId: string): Record<string, UserCloudR
  * Save cached records for user
  */
 export function saveLocalCachedRecords(userId: string, records: Record<string, UserCloudRecord>): void {
-  try {
-    localStorage.setItem(`${LOCAL_RECORDS_KEY_PREFIX}${userId}`, JSON.stringify(records));
-  } catch (err) {
-    console.warn("Storage quota exceeded caching user records:", err);
-  }
+  safeSetLocalStorage(`${LOCAL_RECORDS_KEY_PREFIX}${userId}`, JSON.stringify(records));
 }
 
 export function purgeLocalRecordsForTopic(
@@ -131,11 +128,7 @@ function getOfflineQueue(): UserCloudRecord[] {
 }
 
 function saveOfflineQueue(queue: UserCloudRecord[]): void {
-  try {
-    localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
-  } catch (err) {
-    console.warn("Error saving offline queue:", err);
-  }
+  safeSetLocalStorage(OFFLINE_QUEUE_KEY, JSON.stringify(queue));
 }
 
 function enqueueOfflineRecord(record: UserCloudRecord): void {
@@ -218,11 +211,51 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
         syncedOfflineCount = offlineQueue.length;
         // Only remove records that were actually included in this request and
         // have not been edited again while the request was in flight.
+        const pushedById = new Map(offlineQueue.map((r) => [r.id, r]));
         const pushedVersions = new Map(offlineQueue.map((r) => [r.id, JSON.stringify(r)]));
         const remainingQueue = getOfflineQueue().filter((r) =>
           r.userId !== userId || pushedVersions.get(r.id) !== JSON.stringify(r)
         );
         saveOfflineQueue(remainingQueue);
+
+        // Normalize localCache updatedAt to server timestamps so a fast device clock
+        // cannot lock out subsequent updates from other devices.
+        try {
+          const pushBody = await pushRes.json() as {
+            serverTime?: number;
+            accepted?: Array<{ id: string; updatedAt: number }>;
+            conflicts?: UserCloudRecord[];
+          };
+          if (Array.isArray(pushBody?.accepted)) {
+            for (const item of pushBody.accepted) {
+              if (!item || typeof item.id !== "string" || typeof item.updatedAt !== "number" || !Number.isFinite(item.updatedAt)) continue;
+              const pushed = pushedById.get(item.id);
+              const cached = localCache[item.id];
+              if (cached && (!pushed || cached.updatedAt === pushed.updatedAt)) {
+                localCache[item.id] = { ...cached, updatedAt: item.updatedAt };
+              }
+            }
+          } else if (typeof pushBody?.serverTime === "number" && Number.isFinite(pushBody.serverTime)) {
+            for (const pushed of offlineQueue) {
+              const cached = localCache[pushed.id];
+              if (cached && cached.updatedAt === pushed.updatedAt && cached.updatedAt > pushBody.serverTime) {
+                localCache[pushed.id] = { ...cached, updatedAt: pushBody.serverTime };
+              }
+            }
+          }
+          if (Array.isArray(pushBody?.conflicts)) {
+            for (const conflict of pushBody.conflicts) {
+              if (!conflict || typeof conflict.id !== "string") continue;
+              const pushed = pushedById.get(conflict.id);
+              const cached = localCache[conflict.id];
+              if (!cached || !pushed || cached.updatedAt === pushed.updatedAt) {
+                localCache[conflict.id] = conflict;
+              }
+            }
+          }
+        } catch {
+          // Non-JSON or empty response; subsequent GET /api/user/sync still reconciles state.
+        }
       } else {
         let serverError = "";
         try {
@@ -268,11 +301,11 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
       const poseKey = (record.data as { poseKey?: unknown })?.poseKey;
       if (typeof poseKey !== "string" || !poseKey) continue;
       const completed = !record.isDeleted && (record.data as { isCompleted?: boolean })?.isCompleted === true;
-      localStorage.setItem(`done-${poseKey}`, String(completed));
+      safeSetLocalStorage(`done-${poseKey}`, String(completed));
     }
 
     saveLocalCachedRecords(userId, localCache);
-    localStorage.setItem(`${LAST_SYNC_KEY_PREFIX}${userId}`, String(Date.now()));
+    safeSetLocalStorage(`${LAST_SYNC_KEY_PREFIX}${userId}`, String(Date.now()));
 
     // Broadcast sync update to app
     window.dispatchEvent(new CustomEvent("cloud_records_synced", { detail: { count: Object.keys(localCache).length } }));
@@ -331,10 +364,25 @@ export async function syncRecord<T = any>(
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(record),
+        body: JSON.stringify({ ...record, clientTime: now }),
       }, user);
 
-      if (!res.ok) {
+      if (res.ok) {
+        try {
+          const responseBody = await res.json();
+          const serverUpdatedAt = responseBody?.record?.updatedAt;
+          if (typeof serverUpdatedAt === "number" && Number.isFinite(serverUpdatedAt)) {
+            record.updatedAt = serverUpdatedAt;
+            const latestCache = getLocalCachedRecords(userId);
+            if (latestCache[recordId] && latestCache[recordId].updatedAt === now) {
+              latestCache[recordId] = { ...latestCache[recordId], updatedAt: serverUpdatedAt };
+              saveLocalCachedRecords(userId, latestCache);
+            }
+          }
+        } catch {
+          // Non-JSON or empty response; keep local record as-is.
+        }
+      } else {
         let serverError = "";
         try {
           const responseBody = await res.json();

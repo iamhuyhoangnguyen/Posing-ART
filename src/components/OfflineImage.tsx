@@ -10,6 +10,7 @@ export const OfflineImage: React.FC<OfflineImageProps> = ({
   className = "",
   alt = "",
   src,
+  decoding = "async",
   ...imageProps
 }) => {
   const [failed, setFailed] = useState(false);
@@ -44,6 +45,7 @@ export const OfflineImage: React.FC<OfflineImageProps> = ({
       {!failed && src && (
         <img
           {...imageProps}
+          decoding={decoding}
           src={src}
           alt={alt}
           className={className}

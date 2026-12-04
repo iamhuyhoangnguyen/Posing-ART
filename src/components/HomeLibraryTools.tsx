@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { ChevronRight, Search } from "lucide-react";
 import type { CategoryItem } from "../types";
+import { normalizeVietnamese } from "../utils/vietnameseSearch";
 
 interface HomeLibraryToolsProps {
   kyyeuCategories: CategoryItem[];
@@ -11,12 +12,15 @@ interface HomeLibraryToolsProps {
 export const HomeLibraryTools: React.FC<HomeLibraryToolsProps> = ({ kyyeuCategories, canhanCategories, onOpenCategory }) => {
   const [query, setQuery] = useState("");
   const results = useMemo(() => {
-    const normalized = query.trim().toLocaleLowerCase("vi");
+    const normalized = normalizeVietnamese(query);
     if (!normalized) return [];
     return ([
       ...kyyeuCategories.map((category, categoryIndex) => ({ section: "kyyeu" as const, category, categoryIndex })),
       ...canhanCategories.map((category, categoryIndex) => ({ section: "canhan" as const, category, categoryIndex })),
-    ]).filter(({ category }) => category.label.toLocaleLowerCase("vi").includes(normalized)).slice(0, 30);
+    ]).filter(({ category }) =>
+      normalizeVietnamese(category.label).includes(normalized) ||
+      normalizeVietnamese(category.description || "").includes(normalized)
+    ).slice(0, 30);
   }, [query, kyyeuCategories, canhanCategories]);
 
   return (
