@@ -1,6 +1,6 @@
 import React from "react";
 import type { CategoryItem } from "../types";
-import { Image as ImageIcon } from "lucide-react";
+import { Image as ImageIcon, Pin } from "lucide-react";
 import { OfflineImage } from "./OfflineImage";
 import { AdminItemActionsMenu } from "./AdminItemActionsMenu";
 
@@ -11,6 +11,9 @@ interface CategoryImageCardProps {
   offlineReadyCount?: number;
   isActive: boolean;
   onSelect: () => void;
+  isPinned?: boolean;
+  isRecent?: boolean;
+  onTogglePin?: () => void;
   isAdmin?: boolean;
   onDelete?: () => void;
   onRename?: () => void;
@@ -27,6 +30,9 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
   offlineReadyCount,
   isActive,
   onSelect,
+  isPinned = false,
+  isRecent = false,
+  onTogglePin,
   isAdmin = false,
   onDelete,
   onRename,
@@ -46,6 +52,7 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
       <ImageIcon className="h-9 w-9 text-zinc-400/70" />
     </div>
   );
+  const hasAdminMenu = Boolean(isAdmin && onDelete && onRename && onChangeCover && onShare && onDownload);
   return (
   <div className="relative">
   <button
@@ -104,8 +111,40 @@ export const CategoryImageCard: React.FC<CategoryImageCardProps> = ({
       </div>
     </div>
   </button>
-  {isAdmin && onDelete && onRename && onChangeCover && onShare && onDownload && (
-    <AdminItemActionsMenu label={category.label} onDelete={onDelete} onRename={onRename} onChangeCover={onChangeCover} onShare={onShare} onDownload={onDownload} />
+  {(onTogglePin || (!isPinned && isRecent)) && (
+    <div
+      className={`absolute top-2.5 z-10 flex items-center gap-1.5 ${
+        hasAdminMenu ? "left-12" : "left-2.5"
+      }`}
+    >
+      {onTogglePin && (
+        <button
+          type="button"
+          onClick={(event) => {
+            event.stopPropagation();
+            onTogglePin();
+          }}
+          aria-label={isPinned ? "Bỏ ghim chủ đề" : "Ghim chủ đề lên đầu"}
+          aria-pressed={isPinned}
+          title={isPinned ? "Bỏ ghim chủ đề" : "Ghim chủ đề lên đầu"}
+          className={`flex h-7 w-7 items-center justify-center rounded-full border transition-all active:scale-95 cursor-pointer ${
+            isPinned
+              ? "bg-amber-500 text-zinc-950 border-amber-300 shadow-md"
+              : "bg-black/50 backdrop-blur-md text-white/90 border-white/20 hover:bg-black/75"
+          }`}
+        >
+          <Pin className={`h-3.5 w-3.5 ${isPinned ? "fill-current" : ""}`} />
+        </button>
+      )}
+      {!isPinned && isRecent && (
+        <span className="px-2 py-0.5 rounded-full bg-black/55 backdrop-blur-md text-[10px] font-bold text-amber-200 border border-white/15 pointer-events-none">
+          Gần đây
+        </span>
+      )}
+    </div>
+  )}
+  {hasAdminMenu && (
+    <AdminItemActionsMenu label={category.label} onDelete={onDelete!} onRename={onRename!} onChangeCover={onChangeCover!} onShare={onShare!} onDownload={onDownload!} />
   )}
   </div>
   );

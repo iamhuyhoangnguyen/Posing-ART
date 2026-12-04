@@ -36,6 +36,8 @@ import {
   LayoutGrid,
   Grid3x3,
   ArrowUp,
+  Pin,
+  Clock,
 } from "lucide-react";
 import { CategoryItem, FilterStatus, PhotoRecord, PoseItem, SectionType } from "./types";
 import { INITIAL_DATA_KYYEU, INITIAL_DATA_CANHAN } from "./data/posesData";
@@ -92,6 +94,14 @@ import { getCurrentUser } from "./utils/userAuth";
 import { QRCodeSVG } from "qrcode.react";
 import { GalleryLightbox, type GalleryViewerItem } from "./components/GalleryLightbox";
 import { ALL_POSE_TAGS, matchesSelectedTags, normalizeCuePrompt, normalizePoseTags } from "./utils/poseTags";
+import {
+  makeCategoryPriorityKey,
+  readPinnedCategories,
+  readRecentCategories,
+  recordCategoryVisit,
+  sortCategoriesByPriority,
+  togglePinnedCategory,
+} from "./utils/categoryPriority";
 import { useCategoryGallery } from "./hooks/useCategoryGallery";
 const ShotlistShareView = lazy(() => import("./components/ShotlistShareView").then((module) => ({ default: module.ShotlistShareView })));
 
@@ -315,6 +325,8 @@ function MainApp() {
   // Search query & filter status
   const [searchQuery, setSearchQuery] = useState("");
   const [recentPoseViews, setRecentPoseViews] = useState<RecentPoseView[]>(readRecentPoseViews);
+  const [pinnedCategoryKeys, setPinnedCategoryKeys] = useState<string[]>(readPinnedCategories);
+  const [recentCategoryMap, setRecentCategoryMap] = useState<Record<string, number>>(readRecentCategories);
   const [showHomeScrollHint, setShowHomeScrollHint] = useState(() => localStorage.getItem(HOME_SCROLL_HINT_KEY) !== "true");
   const [filterStatus, setFilterStatus] = useState<FilterStatus>("all");
 
@@ -816,6 +828,62 @@ function MainApp() {
     return "";
   }, [canhanCover, canhanData]);
 
+  const handleTogglePinCategory = useCallback((section: "kyyeu" | "canhan", categoryId: string) => {
+    setPinnedCategoryKeys(togglePinnedCategory(section, categoryId));
+  }, []);
+
+  const pinnedCategoryKeySet = useMemo(() => new Set(pinnedCategoryKeys), [pinnedCategoryKeys]);
+
+  const topRecentCategoryKeySet = useMemo(() => {
+    const topKeys = Object.entries(recentCategoryMap)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([key]) => key);
+    return new Set(topKeys);
+  }, [recentCategoryMap]);
+
+  const sortedKyyeuCategories = useMemo(
+    () => sortCategoriesByPriority("kyyeu", kyyeuData, pinnedCategoryKeys, recentCategoryMap),
+    [kyyeuData, pinnedCategoryKeys, recentCategoryMap],
+  );
+
+  const sortedCanhanCategories = useMemo(
+    () => sortCategoriesByPriority("canhan", canhanData, pinnedCategoryKeys, recentCategoryMap),
+    [canhanData, pinnedCategoryKeys, recentCategoryMap],
+  );
+
+  const quickAccessCategories = useMemo(() => {
+    const items = [
+      ...kyyeuData.map((category, originalIdx) => ({
+        section: "kyyeu" as const,
+        category,
+        originalIdx,
+        key: makeCategoryPriorityKey("kyyeu", category.id),
+      })),
+      ...canhanData.map((category, originalIdx) => ({
+        section: "canhan" as const,
+        category,
+        originalIdx,
+        key: makeCategoryPriorityKey("canhan", category.id),
+      })),
+    ]
+      .filter(({ key }) => pinnedCategoryKeySet.has(key) || (recentCategoryMap[key] || 0) > 0)
+      .map((item) => ({
+        ...item,
+        isPinned: pinnedCategoryKeySet.has(item.key),
+        pinIndex: pinnedCategoryKeys.indexOf(item.key),
+        recentTs: recentCategoryMap[item.key] || 0,
+      }))
+      .sort((a, b) => {
+        if (a.isPinned && b.isPinned) return a.pinIndex - b.pinIndex;
+        if (a.isPinned) return -1;
+        if (b.isPinned) return 1;
+        return b.recentTs - a.recentTs;
+      })
+      .slice(0, 8);
+    return items;
+  }, [kyyeuData, canhanData, pinnedCategoryKeys, pinnedCategoryKeySet, recentCategoryMap]);
+
   const toggleGridCols = () => {
     setGridCols((prev) => {
       const next: 2 | 3 = prev === 2 ? 3 : 2;
@@ -902,6 +970,7 @@ function MainApp() {
     const index = categories.findIndex((category) => category.id === categoryId);
     if (index < 0) return;
     deepLinkHandled.current = true;
+    setRecentCategoryMap(recordCategoryVisit(section, categoryId));
     setCurrentSection(section);
     if (section === "kyyeu") setActiveKyyeuCatIdx(index);
     else setActiveCanhanCatIdx(index);
@@ -923,6 +992,11 @@ function MainApp() {
   };
 
   const openLibraryCategory = (section: "kyyeu" | "canhan", categoryIndex: number) => {
+    const categories = section === "kyyeu" ? kyyeuData : canhanData;
+    const targetCategory = categories[categoryIndex];
+    if (targetCategory) {
+      setRecentCategoryMap(recordCategoryVisit(section, targetCategory.id));
+    }
     setCurrentSection(section);
     if (section === "kyyeu") setActiveKyyeuCatIdx(categoryIndex);
     else setActiveCanhanCatIdx(categoryIndex);
@@ -2215,6 +2289,41 @@ function MainApp() {
               onOpenCategoryPhoto={openLibraryCategoryPhoto}
             />
 
+            {quickAccessCategories.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
+                    <Pin className="w-3 h-3 text-amber-500" />
+                    Truy cập nhanh (Ghim &amp; Gần đây)
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
+                  {quickAccessCategories.map(({ section, category, originalIdx, key, isPinned }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => openLibraryCategory(section, originalIdx)}
+                      className={`shrink-0 flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold border transition-all active:scale-95 cursor-pointer ${
+                        isPinned
+                          ? "bg-amber-500/15 border-amber-500/40 text-amber-800 dark:text-amber-300 hover:bg-amber-500/25"
+                          : "bg-white dark:bg-zinc-900 border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-200 hover:border-amber-400"
+                      }`}
+                    >
+                      {isPinned ? (
+                        <Pin className="w-3 h-3 text-amber-500 fill-current shrink-0" />
+                      ) : (
+                        <Clock className="w-3 h-3 text-zinc-400 shrink-0" />
+                      )}
+                      <span className="max-w-[140px] truncate">{category.label}</span>
+                      <span className="text-[10px] font-semibold opacity-60">
+                        {section === "kyyeu" ? "Kỷ yếu" : "Concept"}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* 2 Main Big Cards with PENCIL ICON BUTTONS */}
             <div className="grid gap-4 sm:gap-5">
               {/* Card 1: KỶ YẾU */}
@@ -2556,8 +2665,13 @@ function MainApp() {
 
                 {/* Vertical Concept Cards */}
                 <div className="flex flex-col gap-2.5 pb-2 pt-0.5">
-                  {canhanData.map((cat, idx) => {
-                    const isActive = idx === activeCanhanCatIdx;
+                  {sortedCanhanCategories.map((cat, idx) => {
+                    const originalIdx = canhanData.findIndex((item) => item.id === cat.id);
+                    const resolvedIdx = originalIdx >= 0 ? originalIdx : idx;
+                    const isActive = resolvedIdx === activeCanhanCatIdx;
+                    const priorityKey = makeCategoryPriorityKey("canhan", cat.id);
+                    const isPinned = pinnedCategoryKeySet.has(priorityKey);
+                    const isRecent = !isPinned && topRecentCategoryKeySet.has(priorityKey);
                     return (
                       <CategoryImageCard
                         key={cat.id || idx}
@@ -2566,18 +2680,16 @@ function MainApp() {
                         galleryImageCount={photoCounts[categoryGalleryKey("canhan", cat.id)] || 0}
                         offlineReadyCount={photoCounts[categoryGalleryKey("canhan", cat.id)] || 0}
                         isActive={isActive}
+                        isPinned={isPinned}
+                        isRecent={isRecent}
+                        onTogglePin={() => handleTogglePinCategory("canhan", cat.id)}
                         isAdmin={isAdminSessionVerified && cat.id !== UNCATEGORIZED_CATEGORY_ID}
-                        onDelete={() => void requestCategoryDeletion("canhan", cat, idx)}
+                        onDelete={() => void requestCategoryDeletion("canhan", cat, resolvedIdx)}
                         onRename={() => promptRenameCategory("canhan", cat)}
                         onChangeCover={() => setActiveEditCover({ type: "category", categoryId: cat.id, title: `Ảnh Đại Diện: ${cat.label}`, subtitle: "Chỉnh sửa ảnh đại diện cho toàn bộ danh mục này", currentImage: cat.coverImage })}
                         onShare={() => void shareLibraryItem(cat.label, `${(cat.images?.filter((image) => !image.photoId).length || 0) + (photoCounts[categoryGalleryKey("canhan", cat.id)] || 0)} ảnh trong ${sectionNames.canhan}.`)}
                         onDownload={() => void downloadCategoryPhotos("canhan", cat)}
-                        onSelect={() => {
-                          setActiveCanhanCatIdx(idx);
-                          setIsCategoryDetailOpen(true);
-                          setSearchQuery("");
-                          setFilterStatus("all");
-                        }}
+                        onSelect={() => openLibraryCategory("canhan", resolvedIdx)}
                       />
                     );
                   })}
@@ -2608,8 +2720,13 @@ function MainApp() {
                     </button>
                   </div>
                 )}
-                {kyyeuData.map((cat, idx) => {
-                  const isActive = idx === activeKyyeuCatIdx;
+                {sortedKyyeuCategories.map((cat, idx) => {
+                  const originalIdx = kyyeuData.findIndex((item) => item.id === cat.id);
+                  const resolvedIdx = originalIdx >= 0 ? originalIdx : idx;
+                  const isActive = resolvedIdx === activeKyyeuCatIdx;
+                  const priorityKey = makeCategoryPriorityKey("kyyeu", cat.id);
+                  const isPinned = pinnedCategoryKeySet.has(priorityKey);
+                  const isRecent = !isPinned && topRecentCategoryKeySet.has(priorityKey);
                   return (
                     <CategoryImageCard
                       key={cat.id || idx}
@@ -2618,18 +2735,16 @@ function MainApp() {
                       galleryImageCount={photoCounts[categoryGalleryKey("kyyeu", cat.id)] || 0}
                       offlineReadyCount={photoCounts[categoryGalleryKey("kyyeu", cat.id)] || 0}
                       isActive={isActive}
+                      isPinned={isPinned}
+                      isRecent={isRecent}
+                      onTogglePin={() => handleTogglePinCategory("kyyeu", cat.id)}
                       isAdmin={isAdminSessionVerified && cat.id !== UNCATEGORIZED_CATEGORY_ID}
-                      onDelete={() => void requestCategoryDeletion("kyyeu", cat, idx)}
+                      onDelete={() => void requestCategoryDeletion("kyyeu", cat, resolvedIdx)}
                       onRename={() => promptRenameCategory("kyyeu", cat)}
                       onChangeCover={() => setActiveEditCover({ type: "category", categoryId: cat.id, title: `Ảnh Đại Diện: ${cat.label}`, subtitle: "Chỉnh sửa ảnh đại diện cho toàn bộ danh mục này", currentImage: cat.coverImage })}
                       onShare={() => void shareLibraryItem(cat.label, `${(cat.images?.filter((image) => !image.photoId).length || 0) + (photoCounts[categoryGalleryKey("kyyeu", cat.id)] || 0)} ảnh trong ${sectionNames.kyyeu}.`)}
                       onDownload={() => void downloadCategoryPhotos("kyyeu", cat)}
-                      onSelect={() => {
-                        setActiveKyyeuCatIdx(idx);
-                        setIsCategoryDetailOpen(true);
-                        setSearchQuery("");
-                        setFilterStatus("all");
-                      }}
+                      onSelect={() => openLibraryCategory("kyyeu", resolvedIdx)}
                     />
                   );
                 })}
