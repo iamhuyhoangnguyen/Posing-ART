@@ -17,6 +17,14 @@ import { INITIAL_DATA_CANHAN, INITIAL_DATA_KYYEU } from "./src/data/posesData";
 import { appendGalleryPhotoReferences, categoryGalleryKey, createLegacyPoseKeyMap, remapLegacyGalleryPhotos, UNCATEGORIZED_CATEGORY_ID } from "./src/utils/categoryGallery";
 import { stripSeedGalleryPhotosFromCloudCategories } from "./src/utils/seedGalleryPhotos";
 import { resolveServerLwwTimestamp } from "./src/utils/lwwTimestamp";
+import { normalizeCuePrompt, normalizePoseTags } from "./src/utils/poseTags";
+import {
+  buildR2ObjectKey,
+  deleteObjectFromR2,
+  fetchObjectFromR2,
+  isR2Enabled,
+  uploadBufferToR2,
+} from "./src/server/r2Storage";
 
 export { resolveServerLwwTimestamp };
 
@@ -74,14 +82,19 @@ interface CloudPhotoItem {
   /** Original V2 pose key retained so a V3 migration can be rolled back. */
   legacyPoseKey?: string;
   note?: string;
+  tags?: string[];
+  cuePrompt?: string;
   uploadedBy?: string;
   uploaderRole?: "admin" | "member";
   status?: "approved";
   createdAt: number;
   imageVersion?: number;
+  r2Key?: string;
+  r2Url?: string;
+  storageProvider?: "mongodb" | "r2";
 }
 
-type CloudPhotoDocument = CloudPhotoItem & { dataUrl: string };
+type CloudPhotoDocument = CloudPhotoItem & { dataUrl?: string };
 type LegacyCloudPhotoItem = CloudPhotoItem & { dataUrl?: string };
 type LegacyCloudDriveData = Omit<Partial<CloudDriveData>, "photos"> & { photos?: LegacyCloudPhotoItem[] };
 
@@ -91,7 +104,7 @@ const PHOTO_TOO_LARGE_ERROR = "Ảnh quá lớn, vui lòng chọn ảnh nhỏ h�
 export interface UserCloudRecord {
   id: string;
   userId: string;
-  type: "favorite" | "savedPose" | "collection" | "generatedIdea" | "personalConcept" | "setting" | "profile";
+  type: "favorite" | "savedPose" | "collection" | "generatedIdea" | "personalConcept" | "setting" | "profile" | "shotlist_session";
   data: any;
   createdAt: number;
   updatedAt: number;
@@ -99,7 +112,7 @@ export interface UserCloudRecord {
 }
 
 const USER_RECORD_TYPES = new Set<UserCloudRecord["type"]>([
-  "favorite", "savedPose", "collection", "generatedIdea", "personalConcept", "setting", "profile",
+  "favorite", "savedPose", "collection", "generatedIdea", "personalConcept", "setting", "profile", "shotlist_session",
 ]);
 const MAX_USER_RECORD_BYTES = 5 * 1024 * 1024;
 const AUTH_TOKEN_LIFETIME_SECONDS = 60 * 60 * 24 * 30;
@@ -183,6 +196,16 @@ interface StoredUser {
 }
 
 const MAX_DELETED_PHOTO_IDS = 2000;
+const MAX_SHOTLIST_SHARES = 500;
+
+interface ShotlistShareEntry {
+  token: string;
+  name: string;
+  shootDate?: string;
+  photoIds: string[];
+  createdAt: number;
+  ownerUserId?: string;
+}
 
 function recordDeletedPhotoId(id: string): void {
   if (!id) return;
@@ -208,6 +231,7 @@ interface CloudDriveData {
   deletedCategories: Array<{ section: "kyyeu" | "canhan"; categoryId: string; poseKeys: string[] }>;
   deletedPoseKeys: string[];
   deletedPhotoIds: string[];
+  shotlistShares?: ShotlistShareEntry[];
   updatedAt: number;
   legacyMigrationComplete?: boolean;
   galleryV300MigrationComplete?: boolean;
@@ -440,6 +464,7 @@ function createEmptyCloudStore(): CloudDriveData {
     deletedCategories: [],
     deletedPoseKeys: [],
     deletedPhotoIds: [],
+    shotlistShares: [],
     updatedAt: Date.now(),
   };
 }
@@ -468,6 +493,17 @@ function normalizeCloudStore(input: LegacyCloudDriveData | Partial<CloudDriveDat
   data.deletedPoseKeys ||= [];
   data.deletedPhotoIds = Array.isArray(data.deletedPhotoIds)
     ? data.deletedPhotoIds.filter((id): id is string => typeof id === "string" && id.length > 0).slice(-MAX_DELETED_PHOTO_IDS)
+    : [];
+  data.shotlistShares = Array.isArray(data.shotlistShares)
+    ? data.shotlistShares
+      .filter((item): item is ShotlistShareEntry =>
+        Boolean(item) &&
+        typeof item.token === "string" &&
+        item.token.length >= 16 &&
+        typeof item.name === "string" &&
+        Array.isArray(item.photoIds)
+      )
+      .slice(-MAX_SHOTLIST_SHARES)
     : [];
 
   // Remove access tokens accidentally embedded in profile sync records by
@@ -533,6 +569,24 @@ function normalizeCloudStore(input: LegacyCloudDriveData | Partial<CloudDriveDat
   data.photos.forEach((photo) => {
     // Photo approval has been removed; normalize legacy pending records at startup.
     photo.status = "approved";
+    if (photo.tags !== undefined) {
+      const normalizedTags = normalizePoseTags(photo.tags);
+      if (normalizedTags.length > 0) photo.tags = normalizedTags;
+      else delete photo.tags;
+    }
+    if (photo.cuePrompt !== undefined) {
+      const normalizedCue = normalizeCuePrompt(photo.cuePrompt);
+      if (normalizedCue) photo.cuePrompt = normalizedCue;
+      else delete photo.cuePrompt;
+    }
+    if (typeof photo.r2Key === "string" && photo.r2Key.trim()) {
+      photo.r2Key = photo.r2Key.trim();
+      photo.storageProvider = "r2";
+    } else {
+      delete photo.r2Key;
+      delete photo.r2Url;
+      if (photo.storageProvider !== "mongodb") delete photo.storageProvider;
+    }
   });
   return data;
 }
@@ -684,6 +738,7 @@ async function persistMongoStore(
       deletedCategories: data.deletedCategories,
       deletedPoseKeys: data.deletedPoseKeys,
       deletedPhotoIds: (data.deletedPhotoIds || []).slice(-MAX_DELETED_PHOTO_IDS),
+      shotlistShares: (data.shotlistShares || []).slice(-MAX_SHOTLIST_SHARES),
       galleryV300MigrationComplete: data.galleryV300MigrationComplete === true,
       galleryV300BackupReference: data.galleryV300BackupReference,
     },
@@ -715,6 +770,9 @@ async function loadMongoStore(): Promise<CloudDriveData> {
     deletedPoseKeys: Array.isArray(metadata?.deletedPoseKeys) ? metadata.deletedPoseKeys : [],
     deletedPhotoIds: Array.isArray(metadata?.deletedPhotoIds)
       ? metadata.deletedPhotoIds.filter((id: unknown): id is string => typeof id === "string" && id.length > 0).slice(-MAX_DELETED_PHOTO_IDS)
+      : [],
+    shotlistShares: Array.isArray(metadata?.shotlistShares)
+      ? metadata.shotlistShares.slice(-MAX_SHOTLIST_SHARES)
       : [],
     galleryV300MigrationComplete: metadata?.galleryV300MigrationComplete === true,
     galleryV300BackupReference: typeof metadata?.galleryV300BackupReference === "string" ? metadata.galleryV300BackupReference : undefined,
@@ -1144,14 +1202,104 @@ app.get("/api/share/:shareToken", (req, res) => {
   res.json({ success: true, categoryName: category?.label || "Danh mục", images });
 });
 
+// Public Shotlist QR Sharing for Clients / Models (read-only)
+app.post("/api/public/shotlist", asyncRoute(async (req, res) => {
+  const user = requireUser(req, res);
+  if (!user) return;
+  const { name, shootDate, photoIds } = req.body || {};
+  const cleanName = typeof name === "string" ? name.trim().slice(0, 120) : "";
+  const cleanDate = typeof shootDate === "string" ? shootDate.trim().slice(0, 40) : undefined;
+  if (!cleanName) {
+    return res.status(400).json({ success: false, error: "Vui lòng nhập tên buổi chụp." });
+  }
+  if (!Array.isArray(photoIds)) {
+    return res.status(400).json({ success: false, error: "Danh sách ảnh Shotlist không hợp lệ." });
+  }
+  const uniquePhotoIds = [...new Set(
+    photoIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0 && id.length <= 160),
+  )];
+  if (uniquePhotoIds.length === 0) {
+    return res.status(400).json({ success: false, error: "Shotlist chưa có ảnh Cloud nào để chia sẻ." });
+  }
+  if (uniquePhotoIds.length > 60) {
+    return res.status(400).json({ success: false, error: "Mỗi link QR Shotlist hỗ trợ tối đa 60 ảnh." });
+  }
+
+  const created = await withStoreMutation(() => {
+    cloudStore.shotlistShares ||= [];
+    let token: string;
+    do {
+      token = randomBytes(24).toString("base64url");
+    } while (cloudStore.shotlistShares.some((entry) => entry.token === token));
+
+    const entry: ShotlistShareEntry = {
+      token,
+      name: cleanName,
+      ...(cleanDate ? { shootDate: cleanDate } : {}),
+      photoIds: uniquePhotoIds,
+      createdAt: Date.now(),
+      ownerUserId: user.id,
+    };
+    cloudStore.shotlistShares.push(entry);
+    if (cloudStore.shotlistShares.length > MAX_SHOTLIST_SHARES) {
+      cloudStore.shotlistShares = cloudStore.shotlistShares.slice(-MAX_SHOTLIST_SHARES);
+    }
+    return entry;
+  });
+
+  res.json({
+    success: true,
+    token: created.token,
+    shareUrl: `/?shotlist=${encodeURIComponent(created.token)}`,
+  });
+}));
+
+app.get("/api/public/shotlist/:token", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const token = req.params.token;
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(token)) {
+    return res.status(404).json({ success: false, error: "Không tìm thấy Shotlist được chia sẻ." });
+  }
+  const entry = (cloudStore.shotlistShares || []).find((item) => item.token === token);
+  if (!entry) {
+    return res.status(404).json({ success: false, error: "Không tìm thấy Shotlist được chia sẻ." });
+  }
+  const photoById = new Map<string, CloudPhotoItem>(
+    cloudStore.photos
+      .filter((photo) => photo.status === "approved")
+      .map((photo) => [photo.id, photo]),
+  );
+  const photos = entry.photoIds
+    .map((id) => photoById.get(id))
+    .filter((photo): photo is CloudPhotoItem => Boolean(photo))
+    .map((photo) => ({
+      id: photo.id,
+      url: `/api/cloud/photo/${encodeURIComponent(photo.id)}/image${photo.imageVersion ? `?v=${photo.imageVersion}` : ""}`,
+      note: photo.note || "",
+      cuePrompt: photo.cuePrompt || "",
+      tags: photo.tags || [],
+      imageVersion: photo.imageVersion,
+    }));
+
+  res.json({
+    success: true,
+    name: entry.name,
+    shootDate: entry.shootDate,
+    createdAt: entry.createdAt,
+    photos,
+  });
+});
+
 // 2. Cloud Drive Full Sync (Fetch all shared photos & custom poses for any device)
 app.get("/api/cloud/sync", (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
-  const photos = cloudStore.photos.map(({ id, poseKey, legacyPoseKey, note, uploadedBy, uploaderRole, createdAt, imageVersion }) => ({
+  const photos = cloudStore.photos.map(({ id, poseKey, legacyPoseKey, note, tags, cuePrompt, uploadedBy, uploaderRole, createdAt, imageVersion }) => ({
     id,
     poseKey,
     legacyPoseKey,
     note,
+    ...(tags?.length ? { tags } : {}),
+    ...(cuePrompt ? { cuePrompt } : {}),
     uploadedBy,
     uploaderRole,
     status: "approved" as const,
@@ -1176,16 +1324,32 @@ app.get("/api/cloud/photo/:id/content", asyncRoute(async (req, res) => {
   if (!mongoCollections) return res.status(503).json({ success: false, error: "Kho ảnh chưa sẵn sàng" });
   const photo = await mongoCollections.photos.findOne(
     { _id: req.params.id },
-    { projection: { _id: 0, id: 1, dataUrl: 1, imageVersion: 1, note: 1, createdAt: 1, uploadedBy: 1, uploaderRole: 1 } },
+    { projection: { _id: 0, id: 1, dataUrl: 1, r2Key: 1, r2Url: 1, storageProvider: 1, imageVersion: 1, note: 1, tags: 1, cuePrompt: 1, createdAt: 1, uploadedBy: 1, uploaderRole: 1 } },
   );
-  if (!photo || typeof photo.dataUrl !== "string") return res.status(404).json({ success: false, error: "Không tìm thấy ảnh" });
+  if (!photo) return res.status(404).json({ success: false, error: "Không tìm thấy ảnh" });
+
+  let resolvedDataUrl = typeof photo.dataUrl === "string" ? photo.dataUrl : "";
+  if (typeof photo.r2Key === "string" && photo.r2Key && isR2Enabled()) {
+    try {
+      const r2Object = await fetchObjectFromR2(photo.r2Key);
+      if (r2Object) {
+        resolvedDataUrl = `data:${r2Object.contentType};base64,${r2Object.buffer.toString("base64")}`;
+      }
+    } catch (err) {
+      console.warn(`[R2 Dual-Read] Failed reading ${photo.r2Key} for /content, falling back to MongoDB:`, err);
+    }
+  }
+  if (!resolvedDataUrl) return res.status(404).json({ success: false, error: "Không tìm thấy ảnh" });
+
   res.json({
     success: true,
     photo: {
       id: photo.id,
-      dataUrl: photo.dataUrl,
+      dataUrl: resolvedDataUrl,
       imageVersion: photo.imageVersion,
       note: photo.note,
+      ...(Array.isArray(photo.tags) && photo.tags.length ? { tags: normalizePoseTags(photo.tags) } : {}),
+      ...(typeof photo.cuePrompt === "string" && photo.cuePrompt.trim() ? { cuePrompt: normalizeCuePrompt(photo.cuePrompt) } : {}),
       createdAt: photo.createdAt,
       uploadedBy: photo.uploadedBy,
       uploaderRole: photo.uploaderRole,
@@ -1198,24 +1362,42 @@ app.get("/api/cloud/photo/:id/image", asyncRoute(async (req, res) => {
   if (!mongoCollections) return res.status(503).send("Image store unavailable");
   const photo = await mongoCollections.photos.findOne(
     { _id: req.params.id },
-    { projection: { _id: 0, status: 1, dataUrl: 1, imageVersion: 1 } },
+    { projection: { _id: 0, status: 1, dataUrl: 1, r2Key: 1, r2Url: 1, imageVersion: 1 } },
   );
   if (!photo || photo.status !== "approved") return res.status(404).send("Image not found");
   if (photo.imageVersion && req.query.v !== String(photo.imageVersion)) {
     res.setHeader("Cache-Control", "no-cache, must-revalidate");
     return res.redirect(302, `/api/cloud/photo/${encodeURIComponent(req.params.id)}/image?v=${photo.imageVersion}`);
   }
-  const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif));base64,([a-zA-Z0-9+/=]+)$/i.exec(photo.dataUrl || "");
-  if (!match) return res.status(415).send("Unsupported image data");
   const isImmutableVersioned =
     Boolean(photo.imageVersion) &&
     typeof req.query.v === "string" &&
     req.query.v === String(photo.imageVersion);
+  const cacheControl = isImmutableVersioned ? "public, max-age=31536000, immutable" : "no-cache, must-revalidate";
+
+  // Dual-Read: serve from Cloudflare R2 when r2Key is present and R2 is enabled
+  if (typeof photo.r2Key === "string" && photo.r2Key && isR2Enabled()) {
+    if (typeof photo.r2Url === "string" && /^https:\/\//i.test(photo.r2Url)) {
+      res.setHeader("Cache-Control", cacheControl);
+      return res.redirect(302, photo.r2Url);
+    }
+    try {
+      const r2Object = await fetchObjectFromR2(photo.r2Key);
+      if (r2Object) {
+        res.setHeader("Content-Type", r2Object.contentType);
+        res.setHeader("Cache-Control", cacheControl);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        return res.send(r2Object.buffer);
+      }
+    } catch (err) {
+      console.warn(`[R2 Dual-Read] Failed reading ${photo.r2Key} for /image, falling back to MongoDB:`, err);
+    }
+  }
+
+  const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif));base64,([a-zA-Z0-9+/=]+)$/i.exec(photo.dataUrl || "");
+  if (!match) return res.status(415).send("Unsupported image data");
   res.setHeader("Content-Type", match[1].toLowerCase());
-  res.setHeader(
-    "Cache-Control",
-    isImmutableVersioned ? "public, max-age=31536000, immutable" : "no-cache, must-revalidate",
-  );
+  res.setHeader("Cache-Control", cacheControl);
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.send(Buffer.from(match[2], "base64"));
 }));
@@ -1548,7 +1730,7 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
   try {
     const user = requireUser(req, res);
     if (!user) return;
-    const { poseKey, dataUrl, note, uploadedBy, localPhotoId } = req.body;
+    const { poseKey, dataUrl, note, tags, cuePrompt, uploadedBy, localPhotoId } = req.body;
     if (!poseKey || !dataUrl) {
       return res.status(400).json({ error: "Thiếu dữ liệu poseKey hoặc ảnh dataUrl" });
     }
@@ -1578,6 +1760,7 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
     if (!mongoCollections) throw new Error("MongoDB storage is not initialized.");
     const role = user.role;
     let insertedPhotoId: string | null = null;
+    let uploadedR2Key: string | null = null;
     try {
       const outcome = await withStoreMutation(async () => {
         const existingPhoto = typeof localPhotoId === "string"
@@ -1600,19 +1783,50 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
           }
         }
 
+        const photoId = `cloud_photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+        const normalizedTags = normalizePoseTags(tags);
+        const normalizedCuePrompt = normalizeCuePrompt(cuePrompt);
+        let r2Key: string | undefined;
+        let r2Url: string | undefined;
+        let storageProvider: "mongodb" | "r2" = "mongodb";
+
+        if (isR2Enabled()) {
+          const parsedDataUrl = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/i.exec(dataUrl);
+          if (parsedDataUrl) {
+            try {
+              const mime = parsedDataUrl[1].toLowerCase();
+              const buffer = Buffer.from(parsedDataUrl[2], "base64");
+              const targetKey = buildR2ObjectKey(photoId, mime);
+              const uploaded = await uploadBufferToR2(targetKey, buffer, mime);
+              r2Key = uploaded.key;
+              r2Url = uploaded.publicUrl;
+              storageProvider = "r2";
+              uploadedR2Key = uploaded.key;
+            } catch (r2Error) {
+              console.warn("[R2 Upload] Failed, falling back safely to MongoDB Base64:", r2Error);
+            }
+          }
+        }
+
         const newPhoto: CloudPhotoItem = {
-          id: `cloud_photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`,
+          id: photoId,
           ownerUserId: user.id,
           localPhotoId: typeof localPhotoId === "string" ? localPhotoId : undefined,
           poseKey: storagePoseKey,
           note: note || "",
+          ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+          ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
           uploadedBy: user.name || uploadedBy || "Thành viên",
           uploaderRole: role,
           status: "approved",
           createdAt: Date.now(),
+          ...(r2Key ? { r2Key, storageProvider } : { storageProvider: "mongodb" }),
+          ...(r2Url ? { r2Url } : {}),
         };
 
-        const photoDocument: CloudPhotoDocument = { ...newPhoto, dataUrl };
+        const photoDocument: CloudPhotoDocument = r2Key
+          ? { ...newPhoto }
+          : { ...newPhoto, dataUrl };
         await mongoCollections!.photos.insertOne({ ...photoDocument, _id: photoDocument.id });
         insertedPhotoId = photoDocument.id;
         cloudStore.photos.unshift(newPhoto);
@@ -1644,6 +1858,9 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
         } catch (rollbackError) {
           console.error("[MongoDB] Failed to roll back uploaded photo document", { photoId: insertedPhotoId, error: rollbackError });
         }
+      }
+      if (uploadedR2Key) {
+        void deleteObjectFromR2(uploadedR2Key);
       }
       throw error;
     }
@@ -1997,11 +2214,166 @@ app.delete("/api/cloud/pose/:id", asyncRoute(async (req, res) => {
   return res.json({ success: true, removed });
 }));
 
+// 6b. Update Photo Metadata (tags, cuePrompt, note) — Admin or photo owner
+app.patch("/api/cloud/photo/:id/metadata", asyncRoute(async (req, res) => {
+  const user = requireUser(req, res);
+  if (!user) return;
+  const { id } = req.params;
+  const { tags, cuePrompt, note } = req.body || {};
+
+  if (tags !== undefined && !Array.isArray(tags)) {
+    return res.status(400).json({ success: false, error: "Danh sách thẻ (tags) không hợp lệ" });
+  }
+  if (cuePrompt !== undefined && typeof cuePrompt !== "string") {
+    return res.status(400).json({ success: false, error: "Câu chỉ mẫu (cuePrompt) không hợp lệ" });
+  }
+  if (note !== undefined && typeof note !== "string") {
+    return res.status(400).json({ success: false, error: "Ghi chú (note) không hợp lệ" });
+  }
+
+  const outcome = await withStoreMutation(() => {
+    const photo = cloudStore.photos.find((p) => p.id === id);
+    if (!photo) return { status: 404 as const, changed: false };
+    const isOwner = Boolean(photo.ownerUserId && photo.ownerUserId === user.id);
+    if (user.role !== "admin" && !isOwner) {
+      return { status: 403 as const, changed: false };
+    }
+
+    let changed = false;
+    if (tags !== undefined) {
+      const nextTags = normalizePoseTags(tags);
+      const prevTags = normalizePoseTags(photo.tags);
+      if (JSON.stringify(nextTags) !== JSON.stringify(prevTags)) {
+        photo.tags = nextTags;
+        changed = true;
+      }
+    }
+    if (cuePrompt !== undefined) {
+      const nextCue = normalizeCuePrompt(cuePrompt);
+      if ((photo.cuePrompt || "") !== nextCue) {
+        photo.cuePrompt = nextCue;
+        changed = true;
+      }
+    }
+    if (note !== undefined) {
+      const nextNote = note.trim().slice(0, 1000);
+      if ((photo.note || "") !== nextNote) {
+        photo.note = nextNote;
+        changed = true;
+      }
+    }
+    return { status: 200 as const, changed, photo: { ...photo } };
+  }, { shouldPersist: (result) => result.status === 200 && result.changed });
+
+  if (outcome.status === 404) {
+    return res.status(404).json({ success: false, error: "Không tìm thấy ảnh" });
+  }
+  if (outcome.status === 403) {
+    return res.status(403).json({ success: false, error: "Bạn không có quyền chỉnh sửa metadata của ảnh này" });
+  }
+  res.json({ success: true, photo: outcome.photo });
+}));
+
+// 6c. Admin batch migration from MongoDB Base64 to Cloudflare R2
+app.post("/api/cloud/admin/migrate-to-r2", asyncRoute(async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!requireAdmin(req, res)) return;
+  if (!mongoCollections) return res.status(503).json({ success: false, error: "Kho ảnh chưa sẵn sàng" });
+  if (!isR2Enabled()) return res.status(400).json({ success: false, error: "Cloudflare R2 chưa được cấu hình (thiếu biến R2_*)." });
+
+  const dryRun = req.body?.dryRun !== false;
+  const rawLimit = Number(req.body?.limit);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, Math.floor(rawLimit))) : 50;
+
+  const query = {
+    dataUrl: { $type: "string", $ne: "" },
+    $or: [{ r2Key: { $exists: false } }, { r2Key: "" }, { r2Key: null }],
+  };
+  const docs = await mongoCollections.photos
+    .find(query, { projection: { _id: 1, id: 1, dataUrl: 1 } })
+    .limit(limit)
+    .toArray();
+
+  const report = {
+    total: docs.length,
+    migrated: 0,
+    skipped: 0,
+    failed: 0,
+    items: [] as Array<{ id: string; r2Key?: string; status: string; bytes?: number }>,
+  };
+  const migratedMeta = new Map<string, { r2Key: string; r2Url?: string }>();
+
+  for (const doc of docs) {
+    const photoId = String(doc.id || doc._id);
+    const dataUrl = typeof doc.dataUrl === "string" ? doc.dataUrl : "";
+    const match = /^data:(image\/(?:jpeg|jpg|png|webp|gif|avif));base64,([a-zA-Z0-9+/=\s]+)$/i.exec(dataUrl);
+    if (!match) {
+      report.skipped += 1;
+      report.items.push({ id: photoId, status: "skipped-invalid-data-url" });
+      continue;
+    }
+    const mime = match[1].toLowerCase();
+    const buffer = Buffer.from(match[2].replace(/\s+/g, ""), "base64");
+    const targetKey = buildR2ObjectKey(photoId, mime);
+
+    if (dryRun) {
+      report.migrated += 1;
+      report.items.push({ id: photoId, r2Key: targetKey, status: "would-migrate", bytes: buffer.byteLength });
+      continue;
+    }
+
+    try {
+      // Upload to R2 FIRST; only remove dataUrl from MongoDB AFTER R2 confirms success
+      const uploaded = await uploadBufferToR2(targetKey, buffer, mime);
+      await mongoCollections.photos.updateOne(
+        { _id: doc._id },
+        {
+          $set: {
+            r2Key: uploaded.key,
+            storageProvider: "r2",
+            ...(uploaded.publicUrl ? { r2Url: uploaded.publicUrl } : {}),
+          },
+          $unset: { dataUrl: "" },
+        },
+      );
+      migratedMeta.set(photoId, { r2Key: uploaded.key, r2Url: uploaded.publicUrl });
+      report.migrated += 1;
+      report.items.push({ id: photoId, r2Key: uploaded.key, status: "migrated", bytes: buffer.byteLength });
+    } catch (error) {
+      report.failed += 1;
+      report.items.push({
+        id: photoId,
+        r2Key: targetKey,
+        status: error instanceof Error ? error.message : "r2-upload-failed",
+      });
+    }
+  }
+
+  if (!dryRun && migratedMeta.size > 0) {
+    await withStoreMutation(() => {
+      let changed = false;
+      for (const [photoId, meta] of migratedMeta) {
+        const item = cloudStore.photos.find((photo) => photo.id === photoId);
+        if (item) {
+          item.r2Key = meta.r2Key;
+          item.storageProvider = "r2";
+          if (meta.r2Url) item.r2Url = meta.r2Url;
+          changed = true;
+        }
+      }
+      return changed;
+    }, { shouldPersist: (changed) => changed });
+  }
+
+  res.json({ success: true, dryRun, ...report });
+}));
+
 // 7. Delete Photo from Cloud Drive (STRICTLY REQUIRES ADMIN)
 app.delete("/api/cloud/photo/:id", asyncRoute(async (req, res) => {
   if (!requireAdmin(req, res)) return;
   const { id } = req.params;
-  await withStoreMutation(() => {
+  const deleted = await withStoreMutation(() => {
+    const target = cloudStore.photos.find((p) => p.id === id);
     const initialLen = cloudStore.photos.length;
     cloudStore.photos = cloudStore.photos.filter((p) => p.id !== id);
     if (cloudStore.photos.length !== initialLen) {
@@ -2011,10 +2383,13 @@ app.delete("/api/cloud/photo/:id", asyncRoute(async (req, res) => {
         }
       }
       recordDeletedPhotoId(id);
-      return true;
+      return { changed: true, r2Key: target?.r2Key };
     }
-    return false;
-  }, { shouldPersist: (changed) => changed, allowEmptyCollections: new Set(["photos"]) });
+    return { changed: false, r2Key: undefined as string | undefined };
+  }, { shouldPersist: (result) => result.changed, allowEmptyCollections: new Set(["photos"]) });
+  if (deleted.r2Key && isR2Enabled()) {
+    void deleteObjectFromR2(deleted.r2Key);
+  }
   res.json({ success: true });
 }));
 

@@ -1,6 +1,7 @@
 import { PhotoRecord } from "../types";
 import { getCurrentUser } from "./userAuth";
 import { compressPhotoBlob, createThumbnailBlob } from "./imageProcessing";
+import { normalizeCuePrompt, normalizePoseTags } from "./poseTags";
 
 const DB_NAME = "PosingArtDB";
 const DB_VERSION = 1;
@@ -204,6 +205,38 @@ export async function updateLocalPhotoMedia(
   });
 }
 
+export async function updateLocalPhotoMetadata(
+  id: number,
+  patch: { tags?: string[]; cuePrompt?: string; note?: string },
+): Promise<PhotoRecord | null> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, "readwrite");
+    const store = tx.objectStore(STORE_NAME);
+    const getReq = store.get(id);
+    getReq.onsuccess = () => {
+      const item = getReq.result as PhotoRecord | undefined;
+      if (!item) {
+        resolve(null);
+        return;
+      }
+      if (patch.tags !== undefined) {
+        item.tags = normalizePoseTags(patch.tags);
+      }
+      if (patch.cuePrompt !== undefined) {
+        item.cuePrompt = normalizeCuePrompt(patch.cuePrompt);
+      }
+      if (patch.note !== undefined) {
+        item.note = String(patch.note);
+      }
+      const putReq = store.put(item);
+      putReq.onsuccess = () => resolve(item);
+      putReq.onerror = () => reject(putReq.error);
+    };
+    getReq.onerror = () => reject(getReq.error);
+  });
+}
+
 export async function getPhotosForPose(poseKey: string): Promise<PhotoRecord[]> {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
@@ -369,6 +402,8 @@ export async function bulkImportPhotos(
     poseKey: string;
     dataUrl: string;
     note?: string;
+    tags?: string[];
+    cuePrompt?: string;
     createdAt?: number;
     cloudId?: string;
     syncId?: string;
@@ -396,6 +431,8 @@ export async function bulkImportPhotos(
       const rawBlob = await res.blob();
       const blob = await compressPhotoBlob(rawBlob);
       const thumbBlob = await createThumbnailBlob(blob);
+      const normalizedTags = normalizePoseTags(item.tags);
+      const normalizedCuePrompt = normalizeCuePrompt(item.cuePrompt);
       await new Promise<void>((resolve, reject) => {
         const tx = db.transaction(STORE_NAME, "readwrite");
         const store = tx.objectStore(STORE_NAME);
@@ -404,6 +441,8 @@ export async function bulkImportPhotos(
           blob,
           thumbBlob,
           note: item.note || "",
+          ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+          ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
           createdAt: item.createdAt || Date.now(),
           ...(item.cloudId ? { cloudId: item.cloudId } : {}),
           ...(item.syncId ? { syncId: item.syncId } : {}),

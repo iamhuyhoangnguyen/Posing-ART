@@ -1,0 +1,148 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CategoryGalleryImage, PhotoRecord } from "../types";
+import { getPhotosForPose } from "../utils/db";
+
+export interface GalleryPhotoUrlEntry {
+  photo: PhotoRecord;
+  url: string;
+}
+
+export interface OfflineDownloadProgress {
+  done: number;
+  total: number;
+}
+
+export interface UseCategoryGalleryOptions {
+  galleryKey: string;
+  isCategoryDetailOpen: boolean;
+  categoryImages?: CategoryGalleryImage[];
+  isOffline: boolean;
+  onRefreshPhotoCounts: () => Promise<void>;
+}
+
+/**
+ * Manages IndexedDB photos, object URL lifecycle, and offline download state
+ * for the currently open category gallery.
+ */
+export function useCategoryGallery({
+  galleryKey,
+  isCategoryDetailOpen,
+  categoryImages,
+  isOffline,
+  onRefreshPhotoCounts,
+}: UseCategoryGalleryOptions) {
+  const [flatGalleryPhotos, setFlatGalleryPhotos] = useState<PhotoRecord[]>([]);
+  const [isDownloadingCategoryOffline, setIsDownloadingCategoryOffline] = useState(false);
+  const [offlineDownloadProgress, setOfflineDownloadProgress] = useState<OfflineDownloadProgress | null>(null);
+
+  const onRefreshPhotoCountsRef = useRef(onRefreshPhotoCounts);
+  onRefreshPhotoCountsRef.current = onRefreshPhotoCounts;
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!galleryKey || !isCategoryDetailOpen) {
+      setFlatGalleryPhotos([]);
+      return;
+    }
+    void getPhotosForPose(galleryKey).then((photos) => {
+      if (!cancelled) setFlatGalleryPhotos(photos);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [galleryKey, isCategoryDetailOpen, categoryImages]);
+
+  useEffect(() => {
+    if (!galleryKey) return;
+    const refresh = () => {
+      void getPhotosForPose(galleryKey).then(setFlatGalleryPhotos);
+    };
+    window.addEventListener("cloud_photo_saved", refresh);
+    return () => window.removeEventListener("cloud_photo_saved", refresh);
+  }, [galleryKey]);
+
+  const refreshCategoryGalleryPhotos = useCallback(async () => {
+    await onRefreshPhotoCountsRef.current();
+    if (galleryKey) setFlatGalleryPhotos(await getPhotosForPose(galleryKey));
+  }, [galleryKey]);
+
+  const galleryPhotoUrls = useMemo<GalleryPhotoUrlEntry[]>(
+    () =>
+      flatGalleryPhotos.map((photo) => ({
+        photo,
+        url: URL.createObjectURL(photo.thumbBlob || photo.blob),
+      })),
+    [flatGalleryPhotos],
+  );
+
+  useEffect(
+    () => () => {
+      galleryPhotoUrls.forEach(({ url }) => URL.revokeObjectURL(url));
+    },
+    [galleryPhotoUrls],
+  );
+
+  const currentCategoryCloudPhotoIds = useMemo(() => {
+    if (!categoryImages?.length) return [];
+    return [
+      ...new Set(
+        categoryImages
+          .map((image) => image.photoId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    ];
+  }, [categoryImages]);
+
+  const currentCategoryOfflineReadyCount = useMemo(() => {
+    if (!currentCategoryCloudPhotoIds.length) return flatGalleryPhotos.length;
+    const localIds = new Set(
+      flatGalleryPhotos.map((photo) => photo.cloudId).filter((id): id is string => Boolean(id)),
+    );
+    return currentCategoryCloudPhotoIds.filter((id) => localIds.has(id)).length;
+  }, [currentCategoryCloudPhotoIds, flatGalleryPhotos]);
+
+  const isCurrentCategoryOfflineComplete =
+    currentCategoryCloudPhotoIds.length > 0 &&
+    currentCategoryOfflineReadyCount >= currentCategoryCloudPhotoIds.length;
+
+  const handleDownloadCategoryForOffline = useCallback(async () => {
+    if (!galleryKey || !currentCategoryCloudPhotoIds.length || isDownloadingCategoryOffline || isOffline) return;
+    setIsDownloadingCategoryOffline(true);
+    setOfflineDownloadProgress({
+      done: 0,
+      total: currentCategoryCloudPhotoIds.length - currentCategoryOfflineReadyCount,
+    });
+    try {
+      const { downloadCategoryForOffline } = await import("../utils/cloudSync");
+      await downloadCategoryForOffline(galleryKey, currentCategoryCloudPhotoIds, (done, total) => {
+        setOfflineDownloadProgress({ done, total });
+      });
+      await refreshCategoryGalleryPhotos();
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Không thể tải danh mục về thiết bị.");
+    } finally {
+      setIsDownloadingCategoryOffline(false);
+      setOfflineDownloadProgress(null);
+    }
+  }, [
+    galleryKey,
+    currentCategoryCloudPhotoIds,
+    currentCategoryOfflineReadyCount,
+    isDownloadingCategoryOffline,
+    isOffline,
+    refreshCategoryGalleryPhotos,
+  ]);
+
+  return {
+    flatGalleryPhotos,
+    setFlatGalleryPhotos,
+    galleryPhotoUrls,
+    refreshCategoryGalleryPhotos,
+    currentCategoryCloudPhotoIds,
+    currentCategoryOfflineReadyCount,
+    isCurrentCategoryOfflineComplete,
+    isDownloadingCategoryOffline,
+    offlineDownloadProgress,
+    handleDownloadCategoryForOffline,
+  };
+}

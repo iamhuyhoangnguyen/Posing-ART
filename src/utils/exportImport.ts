@@ -1,6 +1,11 @@
 import { CategoryItem } from "../types";
 import { getAllPhotos, bulkImportPhotos } from "./db";
 import { safeGetLocalStorage, safeSetLocalStorage } from "./safeStorage";
+import {
+  getShotlistSessions,
+  restoreShotlistSessionsFromBackup,
+  type ShotlistSession,
+} from "../services/shotlistSessionService";
 
 const SHOTLIST_STORAGE_KEY = "posing_shotlist_v1";
 const CAPTURED_STORAGE_KEY = "posing_captured_v1";
@@ -15,12 +20,15 @@ export interface BackupData {
   };
   shotlist?: string[];
   captured?: string[];
+  shotlistSessions?: ShotlistSession[];
   kyyeuData: CategoryItem[];
   canhanData: CategoryItem[];
   photos: Array<{
     poseKey: string;
     dataUrl: string;
     note?: string;
+    tags?: string[];
+    cuePrompt?: string;
     createdAt?: number;
     cloudId?: string;
     syncId?: string;
@@ -76,6 +84,8 @@ export async function exportAllData(
         poseKey: photo.poseKey,
         dataUrl,
         note: photo.note || "",
+        ...(photo.tags?.length ? { tags: photo.tags } : {}),
+        ...(photo.cuePrompt ? { cuePrompt: photo.cuePrompt } : {}),
         createdAt: photo.createdAt,
         ...(photo.cloudId ? { cloudId: photo.cloudId } : {}),
         ...(photo.syncId ? { syncId: photo.syncId } : {}),
@@ -94,6 +104,7 @@ export async function exportAllData(
 
   const shotlist = readStringArrayFromStorage(SHOTLIST_STORAGE_KEY);
   const captured = readStringArrayFromStorage(CAPTURED_STORAGE_KEY);
+  const shotlistSessions = getShotlistSessions();
 
   const backup: BackupData = {
     version: 2,
@@ -102,6 +113,7 @@ export async function exportAllData(
     sectionCovers,
     ...(shotlist ? { shotlist } : {}),
     ...(captured ? { captured } : {}),
+    ...(shotlistSessions.length ? { shotlistSessions } : {}),
     kyyeuData,
     canhanData,
     photos: photosPayload,
@@ -157,6 +169,9 @@ export async function importBackupData(file: File): Promise<{
   if (Array.isArray(data.captured)) {
     const validCaptured = data.captured.filter((item): item is string => typeof item === "string");
     safeSetLocalStorage(CAPTURED_STORAGE_KEY, JSON.stringify(validCaptured));
+  }
+  if (Array.isArray(data.shotlistSessions) && data.shotlistSessions.length > 0) {
+    restoreShotlistSessionsFromBackup(data.shotlistSessions);
   }
 
   // Restore photos into IndexedDB

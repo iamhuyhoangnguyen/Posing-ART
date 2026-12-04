@@ -53,6 +53,8 @@ export interface PhotoRecord {
   dataUrl?: string;
   createdAt: number;
   note?: string;
+  tags?: string[];
+  cuePrompt?: string;
   uploadedBy?: string;
   uploaderRole?: UserRole;
 }

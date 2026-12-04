@@ -5,10 +5,12 @@ import {
   openDatabase,
   updatePhotoCloudState,
   updateLocalPhotoMedia,
+  updateLocalPhotoMetadata,
   deletePhotosForPoses,
   deletePhotosByCloudIds,
   remapPhotosToCategoryGalleries,
 } from "./db";
+import { normalizeCuePrompt, normalizePoseTags } from "./poseTags";
 import { compressPhotoBlob, createThumbnailBlob } from "./imageProcessing";
 import { safeSetLocalStorage } from "./safeStorage";
 import { getAdminToken } from "./adminAuth";
@@ -24,6 +26,8 @@ export interface CloudPhotoItem {
   poseKey: string;
   legacyPoseKey?: string;
   note?: string;
+  tags?: string[];
+  cuePrompt?: string;
   uploadedBy?: string;
   uploaderRole?: "admin" | "member";
   status?: "approved";
@@ -66,12 +70,16 @@ export async function uploadPhotoToCloud(
   uploaderRole?: "admin" | "member",
   localPhotoId?: string,
   expectedUserId?: string,
+  tags?: string[],
+  cuePrompt?: string,
 ): Promise<{ success: boolean; cloudId?: string }> {
   try {
     const user = getCurrentUser();
     if (!user?.token || (expectedUserId && user.id !== expectedUserId)) return { success: false };
     const compressedPhoto = await compressPhotoBlob(blobOrDataUrl);
     const dataUrl = await blobToDataUrl(compressedPhoto);
+    const normalizedTags = normalizePoseTags(tags);
+    const normalizedCuePrompt = normalizeCuePrompt(cuePrompt);
 
     const upload = (token: string) => fetch(serverUrl("/api/cloud/upload-photo"), {
       method: "POST",
@@ -80,6 +88,8 @@ export async function uploadPhotoToCloud(
         poseKey,
         dataUrl,
         note: note || "",
+        ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+        ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
         uploadedBy: uploadedBy || "Người dùng",
         uploaderRole: uploaderRole || "member",
         status: "approved",
@@ -132,6 +142,8 @@ export async function syncPendingLocalPhotos(): Promise<number> {
         photo.uploaderRole,
         syncId,
         currentUser.id,
+        photo.tags,
+        photo.cuePrompt,
       );
       if (result.success && result.cloudId) {
         await updatePhotoCloudState(photo.id, syncId, result.cloudId);
@@ -145,6 +157,49 @@ export async function syncPendingLocalPhotos(): Promise<number> {
     }
   }
   return uploaded;
+}
+
+/**
+ * Best-effort sync of photo metadata (tags, cuePrompt, note) to Cloud Drive.
+ * Never throws so local edits remain intact when offline or unauthenticated.
+ */
+export async function updateCloudPhotoMetadata(
+  cloudId: string,
+  patch: { tags?: string[]; cuePrompt?: string; note?: string },
+): Promise<boolean> {
+  try {
+    if (!cloudId) return false;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return false;
+    const user = getCurrentUser();
+    if (!user?.token) return false;
+
+    const payload: { tags?: string[]; cuePrompt?: string; note?: string } = {};
+    if (patch.tags !== undefined) payload.tags = normalizePoseTags(patch.tags);
+    if (patch.cuePrompt !== undefined) payload.cuePrompt = normalizeCuePrompt(patch.cuePrompt);
+    if (patch.note !== undefined) payload.note = patch.note;
+
+    const send = (token: string) =>
+      fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}/metadata`), {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+
+    let res = await send(user.token);
+    if (res.status === 401) {
+      const refreshedUser = await refreshCurrentUserSession(user);
+      if (refreshedUser?.token && refreshedUser.id === user.id) {
+        res = await send(refreshedUser.token);
+      }
+    }
+    return res.ok;
+  } catch (err) {
+    console.warn("Cloud photo metadata sync deferred:", err);
+    return false;
+  }
 }
 
 /**
@@ -291,6 +346,26 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
 
     // 3. Download photos from Cloud that aren't yet in local IndexedDB or have a newer imageVersion
     if (cloudData.photos && cloudData.photos.length > 0) {
+      // Backfill cloud tags & cuePrompt onto already-cached local photos when missing locally.
+      for (const cp of cloudData.photos) {
+        const existingLocal = localByCloudId.get(cp.id);
+        if (!existingLocal) continue;
+        const cloudTags = normalizePoseTags(cp.tags);
+        const cloudCue = normalizeCuePrompt(cp.cuePrompt);
+        const patch: { tags?: string[]; cuePrompt?: string } = {};
+        if (cloudTags.length > 0 && (!existingLocal.tags || existingLocal.tags.length === 0)) {
+          patch.tags = cloudTags;
+        }
+        if (cloudCue && !existingLocal.cuePrompt) {
+          patch.cuePrompt = cloudCue;
+        }
+        if (patch.tags !== undefined || patch.cuePrompt !== undefined) {
+          await updateLocalPhotoMetadata(existingLocal.id, patch);
+          if (patch.tags !== undefined) existingLocal.tags = patch.tags;
+          if (patch.cuePrompt !== undefined) existingLocal.cuePrompt = patch.cuePrompt;
+        }
+      }
+
       const db = await openDatabase();
       const pendingPhotos = cloudData.photos.filter((photo) => {
         const localPhoto = localByCloudId.get(photo.id);
@@ -304,11 +379,13 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
           try {
             const contentRes = await fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cp.id)}/content`));
             if (!contentRes.ok) throw new Error(`Cloud photo content request failed (${contentRes.status})`);
-            const contentData = await contentRes.json() as { photo?: { dataUrl?: string } };
+            const contentData = await contentRes.json() as { photo?: { dataUrl?: string; tags?: string[]; cuePrompt?: string } };
             if (!contentData.photo?.dataUrl) throw new Error("Cloud photo response did not include image data");
             const photoRes = await fetch(contentData.photo.dataUrl);
             const blob = await photoRes.blob();
             const thumbBlob = await createThumbnailBlob(blob);
+            const normalizedTags = normalizePoseTags(contentData.photo.tags ?? cp.tags);
+            const normalizedCuePrompt = normalizeCuePrompt(contentData.photo.cuePrompt ?? cp.cuePrompt);
             const existingLocal = localByCloudId.get(cp.id);
             if (existingLocal) {
               await updateLocalPhotoMedia(existingLocal.id, blob, thumbBlob, cp.imageVersion);
@@ -325,6 +402,8 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
                   blob,
                   thumbBlob,
                   note: cp.note || "",
+                  ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+                  ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
                   createdAt: cp.createdAt || Date.now(),
                   cloudId: cp.id,
                   imageVersion: cp.imageVersion,
@@ -342,6 +421,8 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
                 blob,
                 thumbBlob,
                 note: cp.note || "",
+                ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+                ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
                 createdAt: cp.createdAt || Date.now(),
                 cloudId: cp.id,
                 imageVersion: cp.imageVersion,
@@ -441,6 +522,8 @@ async function downloadCategoryForOfflineInternal(
             dataUrl?: string;
             imageVersion?: number;
             note?: string;
+            tags?: string[];
+            cuePrompt?: string;
             createdAt?: number;
             uploadedBy?: string;
             uploaderRole?: "admin" | "member";
@@ -450,6 +533,8 @@ async function downloadCategoryForOfflineInternal(
         const photoRes = await fetch(contentData.photo.dataUrl);
         const blob = await photoRes.blob();
         const thumbBlob = await createThumbnailBlob(blob);
+        const normalizedTags = normalizePoseTags(contentData.photo.tags);
+        const normalizedCuePrompt = normalizeCuePrompt(contentData.photo.cuePrompt);
         const existingLocal = localByCloudId.get(cloudId);
         if (existingLocal) {
           if (contentData.photo.imageVersion !== existingLocal.imageVersion) {
@@ -468,6 +553,8 @@ async function downloadCategoryForOfflineInternal(
               blob,
               thumbBlob,
               note: contentData.photo?.note || "",
+              ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+              ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
               createdAt: contentData.photo?.createdAt || Date.now(),
               uploadedBy: contentData.photo?.uploadedBy,
               uploaderRole: contentData.photo?.uploaderRole,

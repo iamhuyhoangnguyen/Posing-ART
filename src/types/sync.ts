@@ -10,7 +10,8 @@ export type CloudRecordType =
   | "generatedIdea"
   | "personalConcept"
   | "setting"
-  | "profile";
+  | "profile"
+  | "shotlist_session";
 
 export interface UserCloudRecord<T = any> {
   id: string;

@@ -30,10 +30,11 @@ import {
   Dices,
   QrCode,
   Maximize,
+  Tag,
 } from "lucide-react";
 import { CategoryItem, FilterStatus, PhotoRecord, PoseItem, SectionType } from "./types";
 import { INITIAL_DATA_KYYEU, INITIAL_DATA_CANHAN } from "./data/posesData";
-import { getPhotoCounts, deletePhotosForPoses, getPhotosForPose, deletePhoto, hasPendingLocalPhotos } from "./utils/db";
+import { getPhotoCounts, deletePhotosForPoses, getPhotosForPose, deletePhoto, hasPendingLocalPhotos, updateLocalPhotoMetadata } from "./utils/db";
 import { Header } from "./components/Header";
 import { CategoryImageCard } from "./components/CategoryImageCard";
 import { GalleryImageCard } from "./components/GalleryImageCard";
@@ -68,13 +69,26 @@ import { safeSetLocalStorage, STORAGE_QUOTA_WARNING_EVENT } from "./utils/safeSt
 import { matchesVietnameseQuery, normalizeVietnamese } from "./utils/vietnameseSearch";
 import {
   getStableGalleryItemKey,
-  readCaptured,
-  readShotlist,
-  resetCapturedSession,
-  toggleCapturedItem,
-  toggleShotlistItem,
 } from "./utils/shotlistStorage";
+import {
+  createShotlistSession,
+  deleteShotlistSession,
+  getActiveSessionId,
+  getShotlistSessions,
+  mergeCloudShotlistSessions,
+  resetSessionCaptured,
+  setActiveSessionId,
+  setSessionShareToken,
+  toggleSessionCapturedItem,
+  toggleSessionShotlistItem,
+  type ShotlistSession,
+} from "./services/shotlistSessionService";
+import { getCurrentUser } from "./utils/userAuth";
+import { QRCodeSVG } from "qrcode.react";
 import { GalleryLightbox, type GalleryViewerItem } from "./components/GalleryLightbox";
+import { ALL_POSE_TAGS, matchesSelectedTags, normalizeCuePrompt, normalizePoseTags } from "./utils/poseTags";
+import { useCategoryGallery } from "./hooks/useCategoryGallery";
+const ShotlistShareView = lazy(() => import("./components/ShotlistShareView").then((module) => ({ default: module.ShotlistShareView })));
 
 type CoverSectionKey = "kyyeu" | "canhan";
 type CoverImageSyncData =
@@ -201,6 +215,21 @@ const homeCardVariants: Variants = {
 };
 
 export default function App() {
+  const publicShotlistToken =
+    typeof window !== "undefined"
+      ? new URLSearchParams(window.location.search).get("shotlist")?.trim() || ""
+      : "";
+  if (publicShotlistToken) {
+    return (
+      <Suspense fallback={null}>
+        <ShotlistShareView token={publicShotlistToken} />
+      </Suspense>
+    );
+  }
+  return <MainApp />;
+}
+
+function MainApp() {
   // Navigation
   const [currentSection, setCurrentSection] = useState<SectionType>("home");
   const currentSectionRef = useRef(currentSection);
@@ -275,19 +304,41 @@ export default function App() {
 
   // Photo counts map from IndexedDB
   const [photoCounts, setPhotoCounts] = useState<Record<string, number>>({});
-  const [flatGalleryPhotos, setFlatGalleryPhotos] = useState<PhotoRecord[]>([]);
   const [galleryLightboxIndex, setGalleryLightboxIndex] = useState<number | null>(null);
   const [gallerySlideDirection, setGallerySlideDirection] = useState(1);
   const [isCueCardOpen, setIsCueCardOpen] = useState(false);
   const [showInspirationDrawer, setShowInspirationDrawer] = useState(false);
-  const [shotlistKeys, setShotlistKeys] = useState<Set<string>>(() => readShotlist());
-  const [capturedKeys, setCapturedKeys] = useState<Set<string>>(() => readCaptured());
+  const [shotlistSessions, setShotlistSessions] = useState<ShotlistSession[]>(() => getShotlistSessions());
+  const [activeShotlistSessionId, setActiveShotlistSessionId] = useState<string>(() => getActiveSessionId());
+  const activeShotlistSession = useMemo(
+    () => shotlistSessions.find((s) => s.id === activeShotlistSessionId) || shotlistSessions[0],
+    [shotlistSessions, activeShotlistSessionId],
+  );
+  const shotlistKeys = useMemo(
+    () => new Set(activeShotlistSession?.itemKeys || []),
+    [activeShotlistSession],
+  );
+  const capturedKeys = useMemo(
+    () => new Set(activeShotlistSession?.capturedKeys || []),
+    [activeShotlistSession],
+  );
+  const [shotlistQrModal, setShotlistQrModal] = useState<{
+    name: string;
+    shootDate?: string;
+    shareUrl: string;
+    photoCount: number;
+  } | null>(null);
+  const [isCreatingShotlistQr, setIsCreatingShotlistQr] = useState(false);
   const [galleryFilter, setGalleryFilter] = useState<"all" | "shotlist" | "uncaptured" | "captured">("all");
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [cloudPhotoMetadataMap, setCloudPhotoMetadataMap] = useState<
+    Record<string, { tags: string[]; cuePrompt: string }>
+  >({});
+  const pendingLightboxPhotoKeyRef = useRef<string | null>(null);
+  const backStackHandlerRef = useRef<() => void>(() => {});
   const deepLinkHandled = useRef(false);
   const lastCloudUpdatedAtRef = useRef<number>(0);
   const lastSyncAttemptRef = useRef<number>(0);
-  const [isDownloadingCategoryOffline, setIsDownloadingCategoryOffline] = useState(false);
-  const [offlineDownloadProgress, setOfflineDownloadProgress] = useState<{ done: number; total: number } | null>(null);
 
   // Modals state
   const [activePoseModal, setActivePoseModal] = useState<{
@@ -583,11 +634,7 @@ export default function App() {
     let isMounted = true;
     let removeListener: (() => void) | undefined;
     void CapacitorApp.addListener("backButton", () => {
-      if (currentSectionRef.current === "home") {
-        void CapacitorApp.exitApp();
-        return;
-      }
-      window.history.back();
+      backStackHandlerRef.current();
     }).then((listener) => {
       if (isMounted) {
         removeListener = () => { void listener.remove(); };
@@ -632,6 +679,9 @@ export default function App() {
 
     const refreshSyncedProgress = () => {
       applySyncedCoverImages();
+      const mergedSessions = mergeCloudShotlistSessions();
+      setShotlistSessions(mergedSessions);
+      setActiveShotlistSessionId(getActiveSessionId());
       setDoneVersion((version) => version + 1);
     };
     const mergeCategoryGalleries = (event: Event) => {
@@ -726,6 +776,27 @@ export default function App() {
   const currentCategory = currentCategories[currentCatIdx] || currentCategories[0];
   const currentCategoryIsPublic = Boolean(currentCategory &&
     (currentSection === "kyyeu" ? INITIAL_DATA_KYYEU : currentSection === "canhan" ? INITIAL_DATA_CANHAN : []).some((category) => category.id === currentCategory.id));
+  const galleryKey = currentCategory && (currentSection === "kyyeu" || currentSection === "canhan")
+    ? categoryGalleryKey(currentSection, currentCategory.id)
+    : "";
+  const {
+    flatGalleryPhotos,
+    setFlatGalleryPhotos,
+    galleryPhotoUrls,
+    refreshCategoryGalleryPhotos,
+    currentCategoryCloudPhotoIds,
+    currentCategoryOfflineReadyCount,
+    isCurrentCategoryOfflineComplete,
+    isDownloadingCategoryOffline,
+    offlineDownloadProgress,
+    handleDownloadCategoryForOffline,
+  } = useCategoryGallery({
+    galleryKey,
+    isCategoryDetailOpen,
+    categoryImages: currentCategory?.images,
+    isOffline,
+    onRefreshPhotoCounts: refreshPhotoCounts,
+  });
   const currentCategoryMatchesSearch = useMemo(() => {
     const q = searchQuery.trim();
     if (!q || !currentCategory) return true;
@@ -789,6 +860,16 @@ export default function App() {
     setIsCategoryDetailOpen(true);
     setSearchQuery("");
     setFilterStatus("all");
+    setSelectedTags([]);
+  };
+
+  const openLibraryCategoryPhoto = (
+    section: "kyyeu" | "canhan",
+    categoryIndex: number,
+    photo: PhotoRecord,
+  ) => {
+    pendingLightboxPhotoKeyRef.current = photo.cloudId ? `photo:${photo.cloudId}` : `local:${photo.id}`;
+    openLibraryCategory(section, categoryIndex);
   };
 
 
@@ -798,28 +879,6 @@ export default function App() {
     return currentCategory.images || [];
   }, [currentCategory]);
 
-  const galleryKey = currentCategory && (currentSection === "kyyeu" || currentSection === "canhan")
-    ? categoryGalleryKey(currentSection, currentCategory.id)
-    : "";
-  useEffect(() => {
-    let cancelled = false;
-    if (!galleryKey || !isCategoryDetailOpen) {
-      setFlatGalleryPhotos([]);
-      return;
-    }
-    void getPhotosForPose(galleryKey).then((photos) => { if (!cancelled) setFlatGalleryPhotos(photos); });
-    return () => { cancelled = true; };
-  }, [galleryKey, isCategoryDetailOpen, currentCategory?.images]);
-  useEffect(() => {
-    if (!galleryKey) return;
-    const refresh = () => { void getPhotosForPose(galleryKey).then(setFlatGalleryPhotos); };
-    window.addEventListener("cloud_photo_saved", refresh);
-    return () => window.removeEventListener("cloud_photo_saved", refresh);
-  }, [galleryKey]);
-  const refreshCategoryGalleryPhotos = async () => {
-    await refreshPhotoCounts();
-    if (galleryKey) setFlatGalleryPhotos(await getPhotosForPose(galleryKey));
-  };
   useEffect(() => {
     let active = true;
     let syncing = false;
@@ -859,8 +918,7 @@ export default function App() {
         if (shouldRunFullSync) tasks.push(performFullSync());
         if (tasks.length > 0) {
           await Promise.all(tasks);
-          await refreshPhotoCounts();
-          if (galleryKey) setFlatGalleryPhotos(await getPhotosForPose(galleryKey));
+          await refreshCategoryGalleryPhotos();
         }
       } catch (error) {
         console.warn("Foreground sync failed:", error);
@@ -891,12 +949,7 @@ export default function App() {
       stopInterval();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [galleryKey]);
-  const galleryPhotoUrls = useMemo(() => flatGalleryPhotos.map((photo) => ({
-    photo,
-    url: URL.createObjectURL(photo.thumbBlob || photo.blob),
-  })), [flatGalleryPhotos]);
-  useEffect(() => () => galleryPhotoUrls.forEach(({ url }) => URL.revokeObjectURL(url)), [galleryPhotoUrls]);
+  }, [refreshCategoryGalleryPhotos]);
   const allGalleryViewerItems = useMemo<GalleryViewerItem[]>(() => {
     const seenItems = new Set<string>();
     const items: GalleryViewerItem[] = [];
@@ -914,6 +967,7 @@ export default function App() {
       const similarImageUrl = image.photoId
         ? serverUrl(`/api/cloud/photo/${encodeURIComponent(image.photoId)}/image`)
         : undefined;
+      const cloudMeta = image.photoId ? cloudPhotoMetadataMap[image.photoId] : undefined;
       items.push({
         key,
         stableKey: getStableGalleryItemKey({ id: key, cloudId: image.photoId, localPhoto: localPhotoEntry?.photo }),
@@ -921,6 +975,8 @@ export default function App() {
         similarImageUrl,
         cloudId: image.photoId,
         localPhoto: localPhotoEntry?.photo,
+        tags: localPhotoEntry?.photo?.tags ?? cloudMeta?.tags,
+        cuePrompt: localPhotoEntry?.photo?.cuePrompt ?? cloudMeta?.cuePrompt,
         canDelete: Boolean(image.photoId || localPhotoEntry),
       });
     }
@@ -928,6 +984,7 @@ export default function App() {
       const key = photo.cloudId ? `photo:${photo.cloudId}` : `local:${photo.id}`;
       if (!seenItems.has(key)) {
         seenItems.add(key);
+        const cloudMeta = photo.cloudId ? cloudPhotoMetadataMap[photo.cloudId] : undefined;
         items.push({
           key,
           stableKey: getStableGalleryItemKey({ id: key, cloudId: photo.cloudId, localPhoto: photo }),
@@ -935,12 +992,14 @@ export default function App() {
           similarImageUrl: photo.cloudId ? serverUrl(`/api/cloud/photo/${encodeURIComponent(photo.cloudId)}/image`) : undefined,
           cloudId: photo.cloudId,
           localPhoto: photo,
+          tags: photo.tags ?? cloudMeta?.tags,
+          cuePrompt: photo.cuePrompt ?? cloudMeta?.cuePrompt,
           canDelete: true,
         });
       }
     }
     return items;
-  }, [displayedGalleryImages, galleryPhotoUrls]);
+  }, [displayedGalleryImages, galleryPhotoUrls, cloudPhotoMetadataMap]);
 
   const galleryViewerItems = useMemo<GalleryViewerItem[]>(() => {
     const q = searchQuery.trim();
@@ -949,7 +1008,12 @@ export default function App() {
       (matchesVietnameseQuery(currentCategory.label, q) || matchesVietnameseQuery(currentCategory.description, q)),
     );
     return allGalleryViewerItems.filter((item) => {
-      if (q && !categoryTextMatches && !matchesVietnameseQuery(item.localPhoto?.note, q)) {
+      const itemCuePrompt = item.cuePrompt ?? item.localPhoto?.cuePrompt;
+      const itemTags = item.tags ?? item.localPhoto?.tags;
+      if (q && !categoryTextMatches && !matchesVietnameseQuery(item.localPhoto?.note, q) && !matchesVietnameseQuery(itemCuePrompt, q)) {
+        return false;
+      }
+      if (selectedTags.length > 0 && !matchesSelectedTags(itemTags, selectedTags)) {
         return false;
       }
       if (galleryFilter === "shotlist") return shotlistKeys.has(item.stableKey);
@@ -957,7 +1021,7 @@ export default function App() {
       if (galleryFilter === "uncaptured") return !capturedKeys.has(item.stableKey);
       return true;
     });
-  }, [allGalleryViewerItems, searchQuery, currentCategory, galleryFilter, shotlistKeys, capturedKeys]);
+  }, [allGalleryViewerItems, searchQuery, currentCategory, galleryFilter, selectedTags, shotlistKeys, capturedKeys]);
 
   const categoryShotlistCount = useMemo(
     () => allGalleryViewerItems.filter((item) => shotlistKeys.has(item.stableKey)).length,
@@ -969,56 +1033,105 @@ export default function App() {
   );
 
   const handleToggleShotlist = useCallback((stableKey: string) => {
-    setShotlistKeys(toggleShotlistItem(stableKey));
-  }, []);
+    if (!activeShotlistSession) return;
+    toggleSessionShotlistItem(activeShotlistSession.id, stableKey);
+    setShotlistSessions(getShotlistSessions());
+  }, [activeShotlistSession]);
 
   const handleToggleCaptured = useCallback((stableKey: string) => {
-    setCapturedKeys(toggleCapturedItem(stableKey));
-  }, []);
+    if (!activeShotlistSession) return;
+    toggleSessionCapturedItem(activeShotlistSession.id, stableKey);
+    setShotlistSessions(getShotlistSessions());
+  }, [activeShotlistSession]);
 
-  const handleResetCapturedOnly = () => {
-    if (!window.confirm("Đặt lại trạng thái Đã chụp (✓) trên TẤT CẢ danh mục cho buổi chụp mới? Danh sách Shotlist và ảnh vẫn được giữ nguyên.")) return;
-    setCapturedKeys(resetCapturedSession());
-  };
-
-  const currentCategoryCloudPhotoIds = useMemo(() => {
-    if (!currentCategory?.images?.length) return [];
-    return [...new Set(
-      currentCategory.images
-        .map((image) => image.photoId)
-        .filter((id): id is string => typeof id === "string" && id.length > 0),
-    )];
-  }, [currentCategory?.images]);
-
-  const currentCategoryOfflineReadyCount = useMemo(() => {
-    if (!currentCategoryCloudPhotoIds.length) return flatGalleryPhotos.length;
-    const localIds = new Set(
-      flatGalleryPhotos.map((photo) => photo.cloudId).filter((id): id is string => Boolean(id)),
-    );
-    return currentCategoryCloudPhotoIds.filter((id) => localIds.has(id)).length;
-  }, [currentCategoryCloudPhotoIds, flatGalleryPhotos]);
-
-  const isCurrentCategoryOfflineComplete =
-    currentCategoryCloudPhotoIds.length > 0 &&
-    currentCategoryOfflineReadyCount >= currentCategoryCloudPhotoIds.length;
-
-  const handleDownloadCategoryForOffline = async () => {
-    if (!galleryKey || !currentCategoryCloudPhotoIds.length || isDownloadingCategoryOffline || isOffline) return;
-    setIsDownloadingCategoryOffline(true);
-    setOfflineDownloadProgress({ done: 0, total: currentCategoryCloudPhotoIds.length - currentCategoryOfflineReadyCount });
-    try {
-      const { downloadCategoryForOffline } = await import("./utils/cloudSync");
-      await downloadCategoryForOffline(galleryKey, currentCategoryCloudPhotoIds, (done, total) => {
-        setOfflineDownloadProgress({ done, total });
-      });
-      await refreshCategoryGalleryPhotos();
-    } catch (error) {
-      window.alert(error instanceof Error ? error.message : "Không thể tải danh mục về thiết bị.");
-    } finally {
-      setIsDownloadingCategoryOffline(false);
-      setOfflineDownloadProgress(null);
+  const handleSwitchShotlistSession = (sessionId: string) => {
+    const switched = setActiveSessionId(sessionId);
+    if (switched) {
+      setActiveShotlistSessionId(switched.id);
+      setShotlistSessions(getShotlistSessions());
     }
   };
+
+  const handleCreateShotlistSession = () => {
+    const name = window.prompt("Nhập tên buổi chụp mới (VD: Kỷ yếu 12A1, Ngoại cảnh Đà Lạt):", "")?.trim();
+    if (!name) return;
+    const shootDate = window.prompt("Ngày chụp (không bắt buộc, VD: 20/05/2026):", "")?.trim() || undefined;
+    const created = createShotlistSession(name, shootDate);
+    setShotlistSessions(getShotlistSessions());
+    setActiveShotlistSessionId(created.id);
+  };
+
+  const handleDeleteActiveShotlistSession = () => {
+    if (!activeShotlistSession || shotlistSessions.length <= 1) return;
+    if (!window.confirm(`Xóa buổi chụp "${activeShotlistSession.name}"? Ảnh trong thư viện không bị xóa.`)) return;
+    const result = deleteShotlistSession(activeShotlistSession.id);
+    if (result.deleted) {
+      setShotlistSessions(result.sessions);
+      setActiveShotlistSessionId(result.activeSessionId);
+    }
+  };
+
+  const handleResetCapturedOnly = () => {
+    if (!activeShotlistSession) return;
+    if (!window.confirm(`Đặt lại trạng thái Đã chụp (✓) cho buổi "${activeShotlistSession.name}"? Danh sách Shotlist và các buổi chụp khác vẫn được giữ nguyên.`)) return;
+    resetSessionCaptured(activeShotlistSession.id);
+    setShotlistSessions(getShotlistSessions());
+  };
+
+  const handleShareActiveShotlistQr = async () => {
+    if (!activeShotlistSession || isCreatingShotlistQr) return;
+    const cloudPhotoIds = activeShotlistSession.itemKeys
+      .filter((key) => key.startsWith("cloud:"))
+      .map((key) => key.slice("cloud:".length));
+    if (cloudPhotoIds.length === 0) {
+      window.alert("Shotlist của buổi chụp này chưa có ảnh Cloud nào. Hãy bấm Ghim (Shotlist) trên các ảnh đã đồng bộ trước khi tạo QR cho khách/mẫu.");
+      return;
+    }
+    const user = getCurrentUser();
+    if (!user?.token) {
+      window.alert("Vui lòng đăng nhập tài khoản để tạo link QR Shotlist cho khách/mẫu.");
+      return;
+    }
+    setIsCreatingShotlistQr(true);
+    try {
+      const res = await fetch(serverUrl("/api/public/shotlist"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${user.token}`,
+        },
+        body: JSON.stringify({
+          name: activeShotlistSession.name,
+          shootDate: activeShotlistSession.shootDate,
+          photoIds: cloudPhotoIds.slice(0, 60),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json.success || !json.token) {
+        throw new Error(json.error || "Không thể tạo link QR Shotlist.");
+      }
+      setSessionShareToken(activeShotlistSession.id, json.token);
+      setShotlistSessions(getShotlistSessions());
+      const origin = typeof window !== "undefined" && window.location.origin.startsWith("http")
+        ? window.location.origin
+        : "https://posing-art-fn3f.vercel.app";
+      setShotlistQrModal({
+        name: activeShotlistSession.name,
+        shootDate: activeShotlistSession.shootDate,
+        shareUrl: `${origin}/?shotlist=${encodeURIComponent(json.token)}`,
+        photoCount: Math.min(cloudPhotoIds.length, 60),
+      });
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : "Không thể tạo mã QR Shotlist.");
+    } finally {
+      setIsCreatingShotlistQr(false);
+    }
+  };
+
+  const activeSessionShotlistCapturedCount = useMemo(() => {
+    if (!activeShotlistSession) return 0;
+    return activeShotlistSession.itemKeys.filter((key) => capturedKeys.has(key)).length;
+  }, [activeShotlistSession, capturedKeys]);
 
   const moveGallery = useCallback((direction: -1 | 1) => {
     if (galleryViewerItems.length < 2) return;
@@ -1035,6 +1148,139 @@ export default function App() {
       ? galleryLightboxIndex
       : null;
 
+  // Keep Android back-button stack synchronized with latest React state (zero stale closures).
+  backStackHandlerRef.current = () => {
+    if (isCueCardOpen) {
+      setIsCueCardOpen(false);
+      return;
+    }
+    if (safeLightboxIndex !== null) {
+      setGalleryLightboxIndex(null);
+      return;
+    }
+    if (showBackupModal) {
+      setShowBackupModal(false);
+      return;
+    }
+    if (showPersonalModal || showSettingsModal) {
+      setShowPersonalModal(false);
+      setShowSettingsModal(false);
+      return;
+    }
+    if (activeAdvisorModal) {
+      setActiveAdvisorModal(null);
+      return;
+    }
+    if (activeEditCover) {
+      setActiveEditCover(null);
+      return;
+    }
+    if (qrShareTarget) {
+      setQrShareTarget(null);
+      return;
+    }
+    if (shotlistQrModal) {
+      setShotlistQrModal(null);
+      return;
+    }
+    if (activePoseModal) {
+      setActivePoseModal(null);
+      return;
+    }
+    if (recompressReport) {
+      setRecompressReport(null);
+      return;
+    }
+    if (customModalConfig.isOpen) {
+      setCustomModalConfig({ isOpen: false });
+      return;
+    }
+    if (showInstallModal) {
+      setShowInstallModal(false);
+      return;
+    }
+    if (categoryDeleteCandidate) {
+      if (!isDeletingCategory) setCategoryDeleteCandidate(null);
+      return;
+    }
+    if (isCategoryDetailOpen) {
+      setIsCategoryDetailOpen(false);
+      setSearchQuery("");
+      setSelectedTags([]);
+      return;
+    }
+    if (currentSectionRef.current !== "home") {
+      window.history.back();
+      return;
+    }
+    void CapacitorApp.exitApp();
+  };
+
+  useEffect(() => {
+    if (!pendingLightboxPhotoKeyRef.current || !isCategoryDetailOpen || galleryViewerItems.length === 0) return;
+    const targetIndex = galleryViewerItems.findIndex((item) => item.key === pendingLightboxPhotoKeyRef.current);
+    if (targetIndex >= 0) {
+      pendingLightboxPhotoKeyRef.current = null;
+      setGallerySlideDirection(1);
+      setGalleryLightboxIndex(targetIndex);
+    }
+  }, [galleryViewerItems, isCategoryDetailOpen]);
+
+  const handleUpdateGalleryItemMetadata = useCallback(
+    async (
+      item: GalleryViewerItem,
+      patch: { tags: string[]; cuePrompt: string },
+    ): Promise<{ notice?: string; isWarning?: boolean } | void> => {
+      const normalizedPatch = {
+        tags: normalizePoseTags(patch.tags),
+        cuePrompt: normalizeCuePrompt(patch.cuePrompt),
+      };
+
+      if (item.localPhoto?.id) {
+        const updated = await updateLocalPhotoMetadata(item.localPhoto.id, normalizedPatch);
+        if (updated) {
+          setFlatGalleryPhotos((prev) =>
+            prev.map((photo) =>
+              photo.id === updated.id
+                ? { ...photo, tags: updated.tags, cuePrompt: updated.cuePrompt }
+                : photo,
+            ),
+          );
+        }
+        if (item.cloudId) {
+          const { updateCloudPhotoMetadata } = await import("./utils/cloudSync");
+          const ok = await updateCloudPhotoMetadata(item.cloudId, normalizedPatch);
+          if (!ok) {
+            return {
+              notice: "Đã lưu trên máy (chưa đồng bộ cloud)",
+              isWarning: true,
+            };
+          }
+          setCloudPhotoMetadataMap((prev) => ({
+            ...prev,
+            [item.cloudId!]: normalizedPatch,
+          }));
+        }
+        return;
+      }
+
+      if (item.cloudId) {
+        const { updateCloudPhotoMetadata } = await import("./utils/cloudSync");
+        const ok = await updateCloudPhotoMetadata(item.cloudId, normalizedPatch);
+        if (!ok) {
+          throw new Error(
+            "Không thể lưu lên cloud (kiểm tra đăng nhập / quyền sở hữu hoặc tải ảnh offline trước)",
+          );
+        }
+        setCloudPhotoMetadataMap((prev) => ({
+          ...prev,
+          [item.cloudId!]: normalizedPatch,
+        }));
+      }
+    },
+    [setFlatGalleryPhotos],
+  );
+
   useEffect(() => {
     if (galleryLightboxIndex === null) return;
     if (galleryViewerItems.length === 0) {
@@ -1050,6 +1296,7 @@ export default function App() {
     setIsCueCardOpen(false);
     setShowInspirationDrawer(false);
     setGalleryFilter("all");
+    setSelectedTags([]);
   }, [galleryKey]);
   useEffect(() => {
     if (safeLightboxIndex === null) return;
@@ -1255,8 +1502,8 @@ export default function App() {
     if (kCover) setKyyeuCover(kCover);
     const cCover = localStorage.getItem("cover-section-canhan");
     if (cCover) setCanhanCover(cCover);
-    setShotlistKeys(readShotlist());
-    setCapturedKeys(readCaptured());
+    setShotlistSessions(getShotlistSessions());
+    setActiveShotlistSessionId(getActiveSessionId());
     refreshPhotoCounts();
     setDoneVersion((v) => v + 1);
   };
@@ -1661,37 +1908,132 @@ export default function App() {
               />
             )}
 
-            {/* Shotlist & Captured quick filter bar */}
+            {/* Multi-Session Shotlist bar + Shotlist & Captured quick filter bar */}
             {allGalleryViewerItems.length > 0 && (
-              <div className="flex items-center gap-1.5 overflow-x-auto pt-0.5">
-                {([
-                  { id: "all", label: `Tất cả (${allGalleryViewerItems.length})` },
-                  { id: "shotlist", label: `Shotlist (${categoryShotlistCount})` },
-                  { id: "uncaptured", label: "Chưa chụp" },
-                  { id: "captured", label: `Đã chụp (${categoryCapturedCount})` },
-                ] as const).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setGalleryFilter(tab.id)}
-                    className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold transition-colors ${
-                      galleryFilter === tab.id
-                        ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                        : "border border-zinc-200 bg-white text-zinc-600 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-                {capturedKeys.size > 0 && (
-                  <button
-                    type="button"
-                    onClick={handleResetCapturedOnly}
-                    className="ml-auto shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
-                  >
-                    Reset buổi chụp
-                  </button>
+              <div className="space-y-1.5">
+                {activeShotlistSession && (
+                  <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-zinc-200/80 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+                    <select
+                      aria-label="Chọn buổi chụp Shotlist"
+                      value={activeShotlistSession.id}
+                      onChange={(event) => handleSwitchShotlistSession(event.target.value)}
+                      className="min-w-0 max-w-[170px] flex-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-bold text-zinc-800 outline-none focus:border-amber-500 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
+                    >
+                      {shotlistSessions.map((session) => (
+                        <option key={session.id} value={session.id}>
+                          {session.name}{session.shootDate ? ` (${session.shootDate})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="shrink-0 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-extrabold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                      {activeShotlistSession.itemKeys.length > 0
+                        ? `Đã chụp ${activeSessionShotlistCapturedCount}/${activeShotlistSession.itemKeys.length}`
+                        : `Đã chụp ${capturedKeys.size}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCreateShotlistSession}
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded-xl border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] font-bold text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Buổi mới</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isCreatingShotlistQr}
+                      onClick={() => void handleShareActiveShotlistQr()}
+                      title="Tạo mã QR chia sẻ Shotlist buổi chụp này cho khách/mẫu"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-amber-500 px-2.5 py-1 text-[11px] font-extrabold text-zinc-950 hover:bg-amber-400 disabled:opacity-60"
+                    >
+                      <QrCode className="h-3 w-3" />
+                      <span>{isCreatingShotlistQr ? "Đang tạo..." : "QR Khách"}</span>
+                    </button>
+                    {shotlistSessions.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={handleDeleteActiveShotlistSession}
+                        title="Xóa buổi chụp đang chọn"
+                        aria-label="Xóa buổi chụp đang chọn"
+                        className="rounded-xl p-1 text-zinc-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 )}
+
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
+                  {([
+                    { id: "all", label: `Tất cả (${allGalleryViewerItems.length})` },
+                    { id: "shotlist", label: `Shotlist (${categoryShotlistCount})` },
+                    { id: "uncaptured", label: "Chưa chụp" },
+                    { id: "captured", label: `Đã chụp (${categoryCapturedCount})` },
+                  ] as const).map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setGalleryFilter(tab.id)}
+                      className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                        galleryFilter === tab.id
+                          ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                          : "border border-zinc-200 bg-white text-zinc-600 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                  {capturedKeys.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleResetCapturedOnly}
+                      className="ml-auto shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300"
+                    >
+                      Reset buổi chụp
+                    </button>
+                  )}
+                </div>
+
+                {/* Smart Tags horizontal chip filter bar */}
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+                  <span className="inline-flex shrink-0 items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    <Tag className="h-3 w-3 text-amber-500" />
+                    <span>Tag:</span>
+                  </span>
+                  {selectedTags.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedTags([])}
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/60 dark:text-rose-300"
+                    >
+                      <X className="h-3 w-3" />
+                      <span>Xóa ({selectedTags.length})</span>
+                    </button>
+                  )}
+                  {ALL_POSE_TAGS.map((tag) => {
+                    const active = selectedTags.includes(tag.id);
+                    return (
+                      <button
+                        key={tag.id}
+                        type="button"
+                        onClick={() =>
+                          setSelectedTags((prev) =>
+                            prev.includes(tag.id)
+                              ? prev.filter((id) => id !== tag.id)
+                              : [...prev, tag.id],
+                          )
+                        }
+                        aria-pressed={active}
+                        className={`shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-bold transition-colors ${
+                          active
+                            ? "bg-amber-500 text-zinc-950 shadow-2xs"
+                            : "border border-zinc-200 bg-white text-zinc-600 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
+                        }`}
+                      >
+                        {tag.label}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             )}
           </div>
@@ -1732,6 +2074,7 @@ export default function App() {
               kyyeuCategories={kyyeuData}
               canhanCategories={canhanData}
               onOpenCategory={openLibraryCategory}
+              onOpenCategoryPhoto={openLibraryCategoryPhoto}
             />
 
             {/* 2 Main Big Cards with PENCIL ICON BUTTONS */}
@@ -2176,7 +2519,7 @@ export default function App() {
             ) : isCategoryDetailOpen ? (
               <div className="space-y-3">
                 <div className="text-center py-14 px-4 bg-white dark:bg-zinc-900 rounded-3xl border border-zinc-200 dark:border-zinc-800 space-y-2">
-                  {galleryFilter !== "all" ? (
+                  {galleryFilter !== "all" || selectedTags.length > 0 ? (
                     <>
                       <ImageIcon className="w-8 h-8 text-zinc-400 mx-auto" />
                       <h3 className="text-sm font-bold text-zinc-800 dark:text-zinc-200">
@@ -2184,7 +2527,10 @@ export default function App() {
                       </h3>
                       <button
                         type="button"
-                        onClick={() => setGalleryFilter("all")}
+                        onClick={() => {
+                          setGalleryFilter("all");
+                          setSelectedTags([]);
+                        }}
                         className="mt-2 text-xs font-bold text-amber-600 dark:text-amber-400 underline"
                       >
                         Xem tất cả ảnh
@@ -2254,6 +2600,7 @@ export default function App() {
           items={galleryViewerItems}
           activeIndex={safeLightboxIndex}
           slideDirection={gallerySlideDirection}
+          categoryLabel={currentCategory?.label}
           isAdminSessionVerified={isAdminSessionVerified}
           isCueCardOpen={isCueCardOpen}
           onSetCueCardOpen={setIsCueCardOpen}
@@ -2267,6 +2614,7 @@ export default function App() {
           capturedKeys={capturedKeys}
           onToggleShotlist={handleToggleShotlist}
           onToggleCaptured={handleToggleCaptured}
+          onUpdateItemMetadata={handleUpdateGalleryItemMetadata}
         />
       )}
       {qrShareTarget && (
@@ -2275,6 +2623,75 @@ export default function App() {
           shareUrl={qrShareTarget.shareUrl}
           onClose={() => setQrShareTarget(null)}
         />
+      )}
+      {shotlistQrModal && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 p-4"
+          role="presentation"
+          onClick={() => setShotlistQrModal(null)}
+        >
+          <section
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shotlist-qr-title"
+            className="relative w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-2xl dark:bg-zinc-900"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <button
+              type="button"
+              aria-label="Đóng mã QR Shotlist"
+              onClick={() => setShotlistQrModal(null)}
+              className="absolute right-3 top-3 rounded-full p-2 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            <h2 id="shotlist-qr-title" className="pr-7 text-lg font-black text-zinc-900 dark:text-white">
+              QR Shotlist cho Khách / Mẫu
+            </h2>
+            <p className="mt-1 text-sm font-semibold text-zinc-600 dark:text-zinc-300">
+              {shotlistQrModal.name}
+              {shotlistQrModal.shootDate ? ` · ${shotlistQrModal.shootDate}` : ""} · {shotlistQrModal.photoCount} dáng
+            </p>
+            <div className="mx-auto mt-4 inline-flex rounded-2xl bg-white p-3 shadow-inner ring-1 ring-zinc-200">
+              <QRCodeSVG
+                value={shotlistQrModal.shareUrl}
+                size={220}
+                level="M"
+                includeMargin
+                title={`Mã QR Shotlist ${shotlistQrModal.name}`}
+              />
+            </div>
+            <p className="mt-3 break-all rounded-xl bg-zinc-100 p-2.5 text-left text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+              {shotlistQrModal.shareUrl}
+            </p>
+            <p className="mt-2 text-xs text-zinc-500">
+              Khách/mẫu quét QR hoặc mở link để xem trước các dáng & câu hướng dẫn, không cần đăng nhập.
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(shotlistQrModal.shareUrl);
+                    window.alert("Đã sao chép link Shotlist.");
+                  } catch {
+                    window.alert("Không thể sao chép tự động, vui lòng copy link phía trên.");
+                  }
+                }}
+                className="inline-flex min-h-11 flex-1 items-center justify-center rounded-xl bg-amber-500 px-4 text-sm font-bold text-zinc-950 hover:bg-amber-400"
+              >
+                Sao chép link
+              </button>
+              <button
+                type="button"
+                onClick={() => setShotlistQrModal(null)}
+                className="inline-flex min-h-11 items-center justify-center rounded-xl border border-zinc-200 px-4 text-sm font-bold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                Đóng
+              </button>
+            </div>
+          </section>
+        </div>
       )}
       {recompressReport && (
         <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-3 sm:p-6" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setRecompressReport(null); }}>
