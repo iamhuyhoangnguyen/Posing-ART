@@ -82,14 +82,18 @@ export async function addPhotos(
     uploaderRole?: "admin" | "member";
     reservedImageCount?: number;
     imageVersion?: number;
+    onProgress?: (done: number, total: number) => void;
   },
 ): Promise<number[]> {
   if (!blobs.length) return [];
   // Compress & generate thumbnails BEFORE opening an IDB transaction to avoid TransactionInactiveError.
+  let preparedCount = 0;
   const preparedMedia = await Promise.all(
     blobs.map(async (rawBlob) => {
       const compressed = await compressPhotoBlob(rawBlob);
       const thumbBlob = await createThumbnailBlob(compressed);
+      preparedCount += 1;
+      extra?.onProgress?.(preparedCount, blobs.length);
       return { blob: compressed, thumbBlob };
     }),
   );

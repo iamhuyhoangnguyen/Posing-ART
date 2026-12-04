@@ -1960,8 +1960,18 @@ function MainApp() {
               </button>
             </div>
 
-            {/* Compact 1-row toolbar: Inspiration toggle, AI, Offline Download, Random, QR */}
+            {/* Compact 1-row toolbar: Add photo, Inspiration toggle, AI, Offline Download, Random, QR */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              <button
+                type="button"
+                onClick={openCategoryGallery}
+                title="Thêm ảnh mới vào danh mục (chọn nhiều ảnh, kéo thả hoặc dán)"
+                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl bg-amber-500 px-2.5 text-xs font-extrabold text-zinc-950 shadow-2xs transition-colors hover:bg-amber-400 active:scale-95"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                <span>Thêm ảnh</span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setShowInspirationDrawer((open) => !open)}
@@ -2783,9 +2793,6 @@ function MainApp() {
                     onToggleCaptured={() => handleToggleCaptured(item.stableKey)}
                   />
                 ))}
-                <button type="button" onClick={openCategoryGallery} className="flex aspect-square flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-zinc-300 bg-white/60 text-xs font-bold text-zinc-500 hover:border-amber-500 hover:text-amber-600 dark:border-zinc-700 dark:bg-zinc-900/60">
-                  <Plus className="h-6 w-6" />Thêm ảnh vào danh mục
-                </button>
               </div>
             ) : isCategoryDetailOpen ? (
               <div className="space-y-3">

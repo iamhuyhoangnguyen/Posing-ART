@@ -70,6 +70,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
   const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<number>>(() => new Set());
   const [openPhotoMenuId, setOpenPhotoMenuId] = useState<number | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
   const fileDragDepth = useRef(0);
   const photosWithUrls = useMemo(
     () => photos.map((photo) => ({ photo, url: URL.createObjectURL(photo.thumbBlob || photo.blob) })),
@@ -175,7 +176,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
   };
 
   const handleUploadFiles = async (files: File[]) => {
-    if (!files.length) return;
+    if (!files.length || uploadProgress) return;
     const invalidFiles = files.filter((file) => !file.type.startsWith("image/"));
     if (invalidFiles.length) {
       setPasteToast(`Chỉ nhận file ảnh. File không hợp lệ: ${invalidFiles.map((file) => file.name).join(", ")}`);
@@ -195,11 +196,13 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     }
     const user = getCurrentUser();
     const isAdmin = isCurrentUserAdmin();
+    setUploadProgress({ done: 0, total: files.length });
     try {
       await addPhotos(poseKey, files, undefined, undefined, {
         uploadedBy: user?.name || "Tài khoản con",
         uploaderRole: isAdmin ? "admin" : "member",
         reservedImageCount: isCategoryGallery ? reservedImageCount : 0,
+        onProgress: (done, total) => setUploadProgress({ done, total }),
       });
       await loadPhotos();
       onPhotosUpdated();
@@ -211,6 +214,8 @@ export const PoseModal: React.FC<PoseModalProps> = ({
         ? `Mỗi chủ đề lưu tối đa ${MAX_PHOTOS_PER_TOPIC} ảnh. Chủ đề hiện có ${photos.length} ảnh; hãy chọn ít ảnh hơn hoặc xóa bớt ảnh.`
         : "Không thể lưu ảnh. Hãy thử chọn ít ảnh hơn hoặc kiểm tra dung lượng thiết bị.");
       setTimeout(() => setPasteToast(null), 5000);
+    } finally {
+      setUploadProgress(null);
     }
   };
 
@@ -503,14 +508,30 @@ export const PoseModal: React.FC<PoseModalProps> = ({
 
                 <button
                   type="button"
+                  disabled={Boolean(uploadProgress)}
                   onClick={handleChoosePhotos}
-                  className="cursor-pointer text-xs font-bold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 px-3 py-1.5 rounded-xl border border-amber-200 dark:border-amber-900/50 flex items-center gap-1 active:scale-95 transition-all shadow-2xs"
+                  className="cursor-pointer text-xs font-bold text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 disabled:opacity-60 px-3 py-1.5 rounded-xl border border-amber-200 dark:border-amber-900/50 flex items-center gap-1 active:scale-95 transition-all shadow-2xs"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Thêm ảnh
+                  {uploadProgress ? `Đang tải ${uploadProgress.done}/${uploadProgress.total}...` : "Thêm ảnh"}
                 </button>
               </div>
             </div>
+
+            {uploadProgress && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200">
+                <div className="flex items-center justify-between gap-2">
+                  <span>Đang nén và lưu ảnh vào danh mục…</span>
+                  <span className="font-bold">{uploadProgress.done}/{uploadProgress.total}</span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-amber-200/80 dark:bg-amber-900/60">
+                  <div
+                    className="h-full rounded-full bg-amber-500 transition-all duration-200"
+                    style={{ width: `${Math.round((uploadProgress.done / Math.max(1, uploadProgress.total)) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {selectionMode && photos.length > 0 && (
               <div className="flex flex-wrap items-center gap-2 rounded-xl bg-zinc-50 dark:bg-zinc-800/70 p-2">
@@ -542,16 +563,31 @@ export const PoseModal: React.FC<PoseModalProps> = ({
               {/* Add card with Paste hint */}
               <button
                 type="button"
+                disabled={Boolean(uploadProgress)}
                 onClick={handleChoosePhotos}
                 onDragEnter={supportsFileDrop ? handleFileDragEnter : undefined}
                 onDragOver={supportsFileDrop ? handleFileDragOver : undefined}
                 onDragLeave={supportsFileDrop ? handleFileDragLeave : undefined}
                 onDrop={supportsFileDrop ? handleFileDrop : undefined}
-                className={`aspect-square rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-1 cursor-pointer transition-colors active:scale-95 text-center p-1 ${isDraggingFiles ? "border-amber-500 bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-300 scale-[1.02]" : "border-zinc-200 dark:border-zinc-800 hover:border-amber-400 dark:hover:border-amber-600 bg-zinc-50 dark:bg-zinc-900/50 text-zinc-400 hover:text-amber-500"}`}
+                className={`aspect-square rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-1 cursor-pointer disabled:opacity-60 transition-colors active:scale-95 text-center p-1 ${isDraggingFiles ? "border-amber-500 bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-300 scale-[1.02]" : "border-zinc-200 dark:border-zinc-800 hover:border-amber-400 dark:hover:border-amber-600 bg-zinc-50 dark:bg-zinc-900/50 text-zinc-400 hover:text-amber-500"}`}
               >
                 <Plus className="w-5 h-5" />
-                <span className="text-[10px] font-bold">{isDraggingFiles ? "Thả ảnh vào đây" : "Thêm ảnh"}</span>
-                <span className="text-[9px] text-zinc-400">{isDraggingFiles ? "Nhận nhiều ảnh cùng lúc" : supportsFileDrop ? "Chọn hoặc kéo thả nhiều ảnh" : "Chọn nhiều ảnh"}</span>
+                <span className="text-[10px] font-bold">
+                  {uploadProgress
+                    ? `Đang tải ${uploadProgress.done}/${uploadProgress.total}`
+                    : isDraggingFiles
+                    ? "Thả ảnh vào đây"
+                    : "Thêm ảnh"}
+                </span>
+                <span className="text-[9px] text-zinc-400">
+                  {uploadProgress
+                    ? "Vui lòng chờ..."
+                    : isDraggingFiles
+                    ? "Nhận nhiều ảnh cùng lúc"
+                    : supportsFileDrop
+                    ? "Chọn hoặc kéo thả nhiều ảnh"
+                    : "Chọn nhiều ảnh"}
+                </span>
               </button>
 
               {photosWithUrls.map(({ photo: p, url: imgUrl }, photoIndex) => {
