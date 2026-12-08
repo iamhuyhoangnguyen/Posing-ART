@@ -1281,6 +1281,16 @@ function MainApp() {
     setGallerySlideDirection(direction);
     setGalleryLightboxIndex((index) => index === null ? null : (index + direction + galleryViewerItems.length) % galleryViewerItems.length);
   }, [galleryViewerItems.length]);
+  const moveGalleryRandom = useCallback(() => {
+    const total = galleryViewerItems.length;
+    if (total < 2) return;
+    setGallerySlideDirection(1);
+    setGalleryLightboxIndex((index) => {
+      if (index === null) return null;
+      const offset = 1 + Math.floor(Math.random() * (total - 1));
+      return (index + offset) % total;
+    });
+  }, [galleryViewerItems.length]);
   const openRandomGalleryImage = () => {
     if (!galleryViewerItems.length) return;
     setGallerySlideDirection(1);
@@ -2898,7 +2908,7 @@ function MainApp() {
         </button>
       </div>
 
-      {/* Flat category gallery viewer (1-hand thumb zone, Wake Lock, Mirror, Pinch/Double-tap Zoom, Cue Card) */}
+      {/* Flat category gallery viewer (1-hand thumb zone, Pinch/Double-tap Zoom, Cue Card) */}
       {safeLightboxIndex !== null && galleryViewerItems[safeLightboxIndex] && (
         <GalleryLightbox
           items={galleryViewerItems}
@@ -2909,6 +2919,7 @@ function MainApp() {
           isCueCardOpen={isCueCardOpen}
           onSetCueCardOpen={setIsCueCardOpen}
           onMove={moveGallery}
+          onRandom={moveGalleryRandom}
           onClose={() => {
             setIsCueCardOpen(false);
             setGalleryLightboxIndex(null);
@@ -2916,8 +2927,6 @@ function MainApp() {
           onDeleteCurrent={() => void deleteGalleryViewerItem()}
           shotlistKeys={shotlistKeys}
           capturedKeys={capturedKeys}
-          onToggleShotlist={handleToggleShotlist}
-          onToggleCaptured={handleToggleCaptured}
           onUpdateItemMetadata={handleUpdateGalleryItemMetadata}
         />
       )}

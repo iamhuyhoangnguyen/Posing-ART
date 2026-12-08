@@ -1,26 +1,21 @@
 import React, { useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import {
-  Bookmark,
   Camera,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
-  FlipHorizontal2,
+  Dices,
   Loader2,
   Maximize,
-  MessageSquareText,
   Save,
   ScanSearch,
   Sparkles,
-  Sun,
   Tag,
   Trash2,
   X,
 } from "lucide-react";
 import type { AIAnalysisResponse, PhotoRecord } from "../types";
 import { googleLensSearchUrl } from "../utils/googleLens";
-import { useScreenWakeLock } from "../hooks/useScreenWakeLock";
 import {
   MAX_CUE_PROMPT_LENGTH,
   normalizeCuePrompt,
@@ -52,12 +47,11 @@ interface GalleryLightboxProps {
   isCueCardOpen: boolean;
   onSetCueCardOpen: (open: boolean) => void;
   onMove: (direction: -1 | 1) => void;
+  onRandom: () => void;
   onClose: () => void;
   onDeleteCurrent: () => void;
   shotlistKeys: Set<string>;
   capturedKeys: Set<string>;
-  onToggleShotlist: (stableKey: string) => void;
-  onToggleCaptured: (stableKey: string) => void;
   onUpdateItemMetadata?: (
     item: GalleryViewerItem,
     patch: { tags: string[]; cuePrompt: string },
@@ -77,19 +71,15 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
   isCueCardOpen,
   onSetCueCardOpen,
   onMove,
+  onRandom,
   onClose,
   onDeleteCurrent,
   shotlistKeys,
   capturedKeys,
-  onToggleShotlist,
-  onToggleCaptured,
   onUpdateItemMetadata,
 }) => {
   const currentItem = items[activeIndex];
-  const [isMirrored, setIsMirrored] = useState(false);
-  const [keepAwake, setKeepAwake] = useState(false);
   const [showCueControls, setShowCueControls] = useState(true);
-  const [showCuePromptOverlay, setShowCuePromptOverlay] = useState(true);
   const [isGhostCameraOpen, setIsGhostCameraOpen] = useState(false);
   const [showMetadataDrawer, setShowMetadataDrawer] = useState(false);
   const [draftTags, setDraftTags] = useState<string[]>([]);
@@ -104,8 +94,6 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fullUrlMap, setFullUrlMap] = useState<Record<string, string>>({});
-
-  const wakeLock = useScreenWakeLock(keepAwake);
 
   // Touch & gesture refs
   const pinchStartDistRef = useRef<number | null>(null);
@@ -379,12 +367,12 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
   };
 
   const imageTransformStyle: React.CSSProperties = {
-    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${isMirrored ? -scale : scale}, ${scale})`,
+    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
     touchAction: scale > 1.05 ? "none" : "pan-y",
   };
 
   const cueImageTransformStyle: React.CSSProperties = {
-    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${isMirrored ? -scale : scale}, ${scale})`,
+    transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${scale})`,
     touchAction: "none",
   };
 
@@ -395,6 +383,68 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
     }
     onClose();
   };
+
+  const stopBarPropagation = {
+    onClick: (event: React.SyntheticEvent) => event.stopPropagation(),
+    onDoubleClick: (event: React.SyntheticEvent) => event.stopPropagation(),
+    onTouchStart: (event: React.TouchEvent) => event.stopPropagation(),
+    onTouchMove: (event: React.TouchEvent) => event.stopPropagation(),
+    onTouchEnd: (event: React.TouchEvent) => event.stopPropagation(),
+  };
+
+  const renderPrimaryNavBar = (
+    onCloseAction: () => void,
+    closeAriaLabel: string,
+    maxWidthClass: string,
+  ) => (
+    <div
+      className={`flex w-full ${maxWidthClass} items-stretch gap-1.5 rounded-2xl border border-white/20 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-md touch-manipulation`}
+      {...stopBarPropagation}
+    >
+      <button
+        type="button"
+        disabled={items.length <= 1}
+        onClick={() => onMove(-1)}
+        aria-label="Ảnh trước"
+        className="flex min-h-12 flex-[1.35] flex-col items-center justify-center gap-0.5 rounded-xl py-3 text-xs font-extrabold text-white transition-colors hover:bg-white/10 active:bg-white/15 disabled:opacity-35"
+      >
+        <ChevronLeft className="h-5 w-5" />
+        <span>Trước</span>
+      </button>
+
+      <button
+        type="button"
+        disabled={items.length <= 1}
+        onClick={onRandom}
+        aria-label="Ảnh ngẫu nhiên"
+        className="flex min-h-12 flex-1 flex-col items-center justify-center gap-0.5 rounded-xl py-3 px-1 text-[11px] sm:text-xs font-bold text-amber-200 transition-colors hover:bg-white/10 active:bg-white/15 disabled:opacity-35"
+      >
+        <Dices className="h-5 w-5" />
+        <span className="whitespace-nowrap">Ngẫu nhiên</span>
+      </button>
+
+      <button
+        type="button"
+        disabled={items.length <= 1}
+        onClick={() => onMove(1)}
+        aria-label="Ảnh tiếp theo"
+        className="flex min-h-12 flex-[1.35] flex-col items-center justify-center gap-0.5 rounded-xl py-3 text-xs font-extrabold text-white transition-colors hover:bg-white/10 active:bg-white/15 disabled:opacity-35"
+      >
+        <ChevronRight className="h-5 w-5" />
+        <span>Sau</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={onCloseAction}
+        aria-label={closeAriaLabel}
+        className="flex min-h-12 flex-[0.9] flex-col items-center justify-center gap-0.5 rounded-xl bg-white/10 py-3 text-[11px] sm:text-xs font-bold text-white transition-colors hover:bg-white/20 active:bg-white/25"
+      >
+        <X className="h-5 w-5" />
+        <span>Đóng</span>
+      </button>
+    </div>
+  );
 
   return (
     <>
@@ -662,93 +712,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
           </div>
 
           {/* Primary 1-hand thumb bar */}
-          <div className="grid w-full max-w-xl grid-cols-7 gap-1 rounded-2xl border border-white/20 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-md">
-            <button
-              type="button"
-              disabled={items.length < 2}
-              onClick={() => onMove(-1)}
-              aria-label="Ảnh trước"
-              className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold text-white hover:bg-white/10 disabled:opacity-35"
-            >
-              <ChevronLeft className="h-4 w-4" />
-              <span>Trước</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsMirrored((v) => !v)}
-              aria-pressed={isMirrored}
-              aria-label="Lật gương"
-              className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold transition-colors ${
-                isMirrored ? "bg-sky-500 text-zinc-950" : "text-white hover:bg-white/10"
-              }`}
-            >
-              <FlipHorizontal2 className="h-4 w-4" />
-              <span>Lật</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={!wakeLock.supported}
-              onClick={() => setKeepAwake((v) => !v)}
-              aria-pressed={wakeLock.active}
-              aria-label="Giữ sáng màn hình"
-              title={wakeLock.supported ? "Giữ sáng màn hình khi chụp" : "Trình duyệt chưa hỗ trợ giữ sáng"}
-              className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold transition-colors disabled:opacity-35 ${
-                wakeLock.active ? "bg-amber-400 text-zinc-950" : "text-white hover:bg-white/10"
-              }`}
-            >
-              <Sun className="h-4 w-4" />
-              <span>Sáng</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onToggleShotlist(currentItem.stableKey)}
-              aria-pressed={isInShotlist}
-              aria-label="Ghim Shotlist"
-              className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold transition-colors ${
-                isInShotlist ? "bg-amber-500 text-zinc-950" : "text-white hover:bg-white/10"
-              }`}
-            >
-              <Bookmark className="h-4 w-4" />
-              <span>Ghim</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onToggleCaptured(currentItem.stableKey)}
-              aria-pressed={isCaptured}
-              aria-label="Đánh dấu đã chụp"
-              className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold transition-colors ${
-                isCaptured ? "bg-emerald-500 text-zinc-950" : "text-white hover:bg-white/10"
-              }`}
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              <span className="whitespace-nowrap">Đã chụp</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={items.length < 2}
-              onClick={() => onMove(1)}
-              aria-label="Ảnh tiếp theo"
-              className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold text-white hover:bg-white/10 disabled:opacity-35"
-            >
-              <ChevronRight className="h-4 w-4" />
-              <span>Sau</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleRequestClose}
-              aria-label="Đóng ảnh"
-              className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl bg-white/10 text-[10px] font-bold text-white hover:bg-white/20"
-            >
-              <X className="h-4 w-4" />
-              <span>Đóng</span>
-            </button>
-          </div>
+          {renderPrimaryNavBar(handleRequestClose, "Đóng ảnh", "max-w-xl")}
         </div>
       </div>
 
@@ -792,7 +756,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
           />
 
           {/* Cue Card bottom overlay: Cue Prompt strip + controls */}
-          {(showCueControls || (currentCuePrompt && showCuePromptOverlay)) && (
+          {(showCueControls || Boolean(currentCuePrompt)) && (
             <div
               className="absolute inset-x-3 z-20 flex flex-col items-center gap-2"
               style={{ bottom: "max(0.75rem, env(safe-area-inset-bottom))" }}
@@ -802,88 +766,14 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
               onTouchMove={(event) => event.stopPropagation()}
               onTouchEnd={(event) => event.stopPropagation()}
             >
-              {currentCuePrompt && showCuePromptOverlay && (
+              {currentCuePrompt && (
                 <div className="w-full max-w-md rounded-2xl border border-amber-400/40 bg-zinc-950/95 px-3.5 py-2 text-center text-xs sm:text-sm font-bold leading-snug text-amber-100 shadow-2xl backdrop-blur-md">
                   “{currentCuePrompt}”
                 </div>
               )}
 
-              {showCueControls && (
-                <div
-                  className={`grid w-full max-w-md ${
-                    currentCuePrompt ? "grid-cols-6" : "grid-cols-5"
-                  } gap-1 rounded-2xl border border-white/20 bg-zinc-950/95 p-1.5 shadow-2xl backdrop-blur-md`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => setIsMirrored((v) => !v)}
-                    aria-pressed={isMirrored}
-                    className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold ${
-                      isMirrored ? "bg-sky-500 text-zinc-950" : "text-white hover:bg-white/10"
-                    }`}
-                  >
-                    <FlipHorizontal2 className="h-4 w-4" />
-                    <span>Lật</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!wakeLock.supported}
-                    onClick={() => setKeepAwake((v) => !v)}
-                    aria-pressed={wakeLock.active}
-                    className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold disabled:opacity-35 ${
-                      wakeLock.active ? "bg-amber-400 text-zinc-950" : "text-white hover:bg-white/10"
-                    }`}
-                  >
-                    <Sun className="h-4 w-4" />
-                    <span>Sáng</span>
-                  </button>
-                  {currentCuePrompt && (
-                    <button
-                      type="button"
-                      onClick={() => setShowCuePromptOverlay((v) => !v)}
-                      aria-pressed={showCuePromptOverlay}
-                      aria-label="Ẩn hoặc hiện câu hô chỉ mẫu"
-                      className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold ${
-                        showCuePromptOverlay ? "bg-amber-400 text-zinc-950" : "text-white hover:bg-white/10"
-                      }`}
-                    >
-                      <MessageSquareText className="h-4 w-4" />
-                      <span>Cue</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onToggleShotlist(currentItem.stableKey)}
-                    aria-pressed={isInShotlist}
-                    className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold ${
-                      isInShotlist ? "bg-amber-500 text-zinc-950" : "text-white hover:bg-white/10"
-                    }`}
-                  >
-                    <Bookmark className="h-4 w-4" />
-                    <span>Shotlist</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onToggleCaptured(currentItem.stableKey)}
-                    aria-pressed={isCaptured}
-                    className={`flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl text-[10px] font-bold ${
-                      isCaptured ? "bg-emerald-500 text-zinc-950" : "text-white hover:bg-white/10"
-                    }`}
-                  >
-                    <CheckCircle2 className="h-4 w-4" />
-                    <span className="whitespace-nowrap">Đã chụp</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onSetCueCardOpen(false)}
-                    aria-label="Thoát chế độ Cue card"
-                    className="flex min-h-11 flex-col items-center justify-center gap-0.5 rounded-xl bg-white/15 text-[10px] font-bold text-white hover:bg-white/25"
-                  >
-                    <X className="h-4 w-4" />
-                    <span>Đóng</span>
-                  </button>
-                </div>
-              )}
+              {showCueControls &&
+                renderPrimaryNavBar(() => onSetCueCardOpen(false), "Thoát chế độ Cue card", "max-w-md")}
             </div>
           )}
         </div>
@@ -894,7 +784,6 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
         imageUrl={activeUrl}
         poseLabel={categoryLabel}
         cuePrompt={currentCuePrompt || undefined}
-        initialMirrored={isMirrored}
         onClose={() => setIsGhostCameraOpen(false)}
       />
     </>
