@@ -41,7 +41,7 @@ import {
 } from "lucide-react";
 import { CategoryItem, FilterStatus, PhotoRecord, PoseItem, SectionType } from "./types";
 import { INITIAL_DATA_KYYEU, INITIAL_DATA_CANHAN } from "./data/posesData";
-import { getPhotoCounts, deletePhotosForPoses, getPhotosForPose, deletePhoto, hasPendingLocalPhotos, updateLocalPhotoMetadata } from "./utils/db";
+import { getAllPhotos, getPhotoCounts, deletePhotosForPoses, getPhotosForPose, deletePhoto, hasPendingLocalPhotos, updateLocalPhotoMetadata } from "./utils/db";
 import { Header } from "./components/Header";
 import { CategoryImageCard } from "./components/CategoryImageCard";
 import { GalleryImageCard } from "./components/GalleryImageCard";
@@ -95,7 +95,7 @@ import { getCurrentUser } from "./utils/userAuth";
 import { QRCodeSVG } from "qrcode.react";
 import { GalleryLightbox, type GalleryViewerItem } from "./components/GalleryLightbox";
 import { ALL_POSE_TAGS, matchesSelectedTags, normalizeCuePrompt, normalizePoseTags } from "./utils/poseTags";
-import { collectPinnedCategoriesOfflineTargets, mergeBatchTags } from "./utils/batchHelpers";
+import { collectPinnedCategoriesOfflineTargets, collectUntaggedLibraryPhotos, mergeBatchTags, type LibraryLocalPhotoLike } from "./utils/batchHelpers";
 import {
   makeCategoryPriorityKey,
   readPinnedCategories,
@@ -105,7 +105,7 @@ import {
   togglePinnedCategory,
 } from "./utils/categoryPriority";
 import { useCategoryGallery } from "./hooks/useCategoryGallery";
-import { runAutoTagQueue, type AutoTagQueueProgress } from "./services/autoTagService";
+import { runFastBatchAutoTagQueue, type AutoTagQueueProgress } from "./services/autoTagService";
 const ShotlistShareView = lazy(() => import("./components/ShotlistShareView").then((module) => ({ default: module.ShotlistShareView })));
 
 type CoverSectionKey = "kyyeu" | "canhan";
@@ -388,9 +388,15 @@ function MainApp() {
   const [isAutoTaggingCategory, setIsAutoTaggingCategory] = useState(false);
   const [autoTagProgress, setAutoTagProgress] = useState<AutoTagQueueProgress | null>(null);
   const [autoTagNotice, setAutoTagNotice] = useState<{ text: string; isWarning?: boolean } | null>(null);
+  const [localPhotoMetas, setLocalPhotoMetas] = useState<LibraryLocalPhotoLike[]>([]);
+  const [isAutoTaggingLibrary, setIsAutoTaggingLibrary] = useState(false);
+  const [libraryAutoTagProgress, setLibraryAutoTagProgress] = useState<AutoTagQueueProgress | null>(null);
+  const [libraryAutoTagNotice, setLibraryAutoTagNotice] = useState<{ text: string; isWarning?: boolean } | null>(null);
   const [backgroundAutoTagToast, setBackgroundAutoTagToast] = useState<{ done: number; total: number } | null>(null);
   const autoTagAbortRef = useRef<AbortController | null>(null);
   const autoTagNoticeTimerRef = useRef<number | null>(null);
+  const libraryAutoTagAbortRef = useRef<AbortController | null>(null);
+  const libraryAutoTagNoticeTimerRef = useRef<number | null>(null);
   const [coverToast, setCoverToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const coverToastTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef(true);
@@ -711,11 +717,31 @@ function MainApp() {
     };
   }, []);
 
+  // Refresh lightweight local photo metadata cache (for Home untagged library count)
+  const refreshLocalPhotoMetas = useCallback(async () => {
+    try {
+      const photos = await getAllPhotos();
+      if (!isMountedRef.current) return;
+      setLocalPhotoMetas(
+        photos.map((photo) => ({
+          id: photo.id,
+          poseKey: photo.poseKey,
+          cloudId: photo.cloudId,
+          tags: photo.tags,
+          cuePrompt: photo.cuePrompt,
+        })),
+      );
+    } catch (e) {
+      console.error("Error refreshing local photo metadata:", e);
+    }
+  }, []);
+
   // Refresh photo counts from IndexedDB
   const refreshPhotoCounts = async () => {
     try {
       const counts = await getPhotoCounts();
       setPhotoCounts(counts);
+      void refreshLocalPhotoMetas();
     } catch (e) {
       console.error("Error refreshing photo counts:", e);
     }
@@ -822,12 +848,19 @@ function MainApp() {
         setBackgroundAutoTagToast({ done: detail.done || 0, total: detail.total });
       }
     };
+    const handleLocalMetadataOrPhotoSaved = () => {
+      if (!libraryAutoTagAbortRef.current) {
+        void refreshLocalPhotoMetas();
+      }
+    };
     window.addEventListener("cloud_records_synced", refreshSyncedProgress);
     window.addEventListener("cloud_category_galleries_synced", mergeCategoryGalleries);
     window.addEventListener("cloud_user_categories_synced", mergeSyncedUserCategories);
     window.addEventListener("cloud_categories_synced", removeDeletedCategories);
     window.addEventListener("cloud_poses_synced", removeDeletedPoses);
     window.addEventListener("posing_background_autotag_status", handleBackgroundAutoTagStatus);
+    window.addEventListener("posing_photo_metadata_updated", handleLocalMetadataOrPhotoSaved);
+    window.addEventListener("cloud_photo_saved", handleLocalMetadataOrPhotoSaved);
     return () => {
       isMountedRef.current = false;
       autoTagAbortRef.current?.abort();
@@ -835,6 +868,12 @@ function MainApp() {
       if (autoTagNoticeTimerRef.current !== null) {
         window.clearTimeout(autoTagNoticeTimerRef.current);
         autoTagNoticeTimerRef.current = null;
+      }
+      libraryAutoTagAbortRef.current?.abort();
+      libraryAutoTagAbortRef.current = null;
+      if (libraryAutoTagNoticeTimerRef.current !== null) {
+        window.clearTimeout(libraryAutoTagNoticeTimerRef.current);
+        libraryAutoTagNoticeTimerRef.current = null;
       }
       if (wakeTimer !== null) {
         window.clearTimeout(wakeTimer);
@@ -850,8 +889,10 @@ function MainApp() {
       window.removeEventListener("cloud_categories_synced", removeDeletedCategories);
       window.removeEventListener("cloud_poses_synced", removeDeletedPoses);
       window.removeEventListener("posing_background_autotag_status", handleBackgroundAutoTagStatus);
+      window.removeEventListener("posing_photo_metadata_updated", handleLocalMetadataOrPhotoSaved);
+      window.removeEventListener("cloud_photo_saved", handleLocalMetadataOrPhotoSaved);
     };
-  }, []);
+  }, [refreshLocalPhotoMetas]);
 
   // Stats calculation
   const stats = useMemo(() => {
@@ -1615,8 +1656,218 @@ function MainApp() {
     [allGalleryViewerItems],
   );
 
+  const untaggedLibraryItems = useMemo(
+    () =>
+      collectUntaggedLibraryPhotos({
+        kyyeuData,
+        canhanData,
+        localPhotos: localPhotoMetas,
+        cloudPhotoMetadataMap,
+      }),
+    [kyyeuData, canhanData, localPhotoMetas, cloudPhotoMetadataMap],
+  );
+
+  const handleAutoTagLibrary = useCallback(async () => {
+    if (isAutoTaggingLibrary || isAutoTaggingCategory || !isOnline || untaggedLibraryItems.length === 0) return;
+
+    libraryAutoTagAbortRef.current?.abort();
+    const controller = new AbortController();
+    libraryAutoTagAbortRef.current = controller;
+
+    if (libraryAutoTagNoticeTimerRef.current !== null) {
+      window.clearTimeout(libraryAutoTagNoticeTimerRef.current);
+      libraryAutoTagNoticeTimerRef.current = null;
+    }
+
+    setIsAutoTaggingLibrary(true);
+    setLibraryAutoTagNotice(null);
+
+    let updateCloudPhotoMetadataFn:
+      | ((cloudId: string, patch: { tags?: string[]; cuePrompt?: string; note?: string }) => Promise<boolean>)
+      | null = null;
+
+    const getCloudUpdater = async () => {
+      if (!updateCloudPhotoMetadataFn) {
+        updateCloudPhotoMetadataFn = (await import("./utils/cloudSync")).updateCloudPhotoMetadata;
+      }
+      return updateCloudPhotoMetadataFn;
+    };
+
+    try {
+      const freshLocalPhotos = await getAllPhotos();
+      if (!isMountedRef.current || controller.signal.aborted) return;
+
+      const targetItems = collectUntaggedLibraryPhotos({
+        kyyeuData,
+        canhanData,
+        localPhotos: freshLocalPhotos,
+        cloudPhotoMetadataMap,
+      });
+
+      if (targetItems.length === 0) {
+        await refreshLocalPhotoMetas();
+        return;
+      }
+
+      setLibraryAutoTagProgress({
+        done: 0,
+        total: targetItems.length,
+        tagged: 0,
+        failed: 0,
+        rateLimited: false,
+      });
+
+      const summary = await runFastBatchAutoTagQueue(targetItems, {
+        batchSize: 4,
+        concurrency: 2,
+        delayMs: 250,
+        signal: controller.signal,
+        getId: (item) => item.key,
+        getSource: (item) =>
+          item.localPhoto
+            ? item.localPhoto.thumbBlob || item.localPhoto.blob || null
+            : item.imageUrl || (item.cloudId ? serverUrl(`/api/cloud/photo/${encodeURIComponent(item.cloudId)}/image`) : null),
+        getCategoryLabel: (item) => item.categoryLabel,
+        onItemTagged: async (item, result) => {
+          if (item.localPhoto?.id) {
+            const nextCuePrompt = item.cuePrompt || item.localPhoto.cuePrompt || result.cuePrompt;
+            const updated = await updateLocalPhotoMetadata(item.localPhoto.id, {
+              tags: result.tags,
+              cuePrompt: nextCuePrompt,
+            });
+            if (updated && isMountedRef.current) {
+              const savedTags = updated.tags ?? result.tags;
+              const savedCue = updated.cuePrompt ?? nextCuePrompt;
+              setLocalPhotoMetas((prev) =>
+                prev.map((photo) =>
+                  photo.id === updated.id
+                    ? { ...photo, tags: savedTags, cuePrompt: savedCue }
+                    : photo,
+                ),
+              );
+              if (item.poseKey === galleryKey) {
+                setFlatGalleryPhotos((prev) =>
+                  prev.map((photo) =>
+                    photo.id === updated.id
+                      ? { ...photo, tags: savedTags, cuePrompt: savedCue }
+                      : photo,
+                  ),
+                );
+              }
+            }
+            const targetCloudId = updated?.cloudId || item.cloudId;
+            if (targetCloudId) {
+              const savedTags = normalizePoseTags(updated?.tags ?? result.tags);
+              const savedCue = normalizeCuePrompt(updated?.cuePrompt ?? nextCuePrompt);
+              if (isMountedRef.current) {
+                setCloudPhotoMetadataMap((prev) => ({
+                  ...prev,
+                  [targetCloudId]: {
+                    tags: savedTags,
+                    cuePrompt: savedCue,
+                  },
+                }));
+              }
+              void getCloudUpdater()
+                .then((updater) =>
+                  updater(targetCloudId, {
+                    tags: savedTags,
+                    cuePrompt: savedCue,
+                  }),
+                )
+                .catch(() => {});
+            }
+            window.dispatchEvent(
+              new CustomEvent("posing_photo_metadata_updated", {
+                detail: { poseKey: item.poseKey },
+              }),
+            );
+            return;
+          }
+
+          if (item.cloudId) {
+            const nextCuePrompt = item.cuePrompt || result.cuePrompt;
+            const updater = await getCloudUpdater();
+            const ok = await updater(item.cloudId, {
+              tags: result.tags,
+              cuePrompt: nextCuePrompt,
+            });
+            if (!ok) {
+              throw new Error("cloud_metadata_update_failed");
+            }
+            if (isMountedRef.current) {
+              setCloudPhotoMetadataMap((prev) => ({
+                ...prev,
+                [item.cloudId!]: {
+                  tags: normalizePoseTags(result.tags),
+                  cuePrompt: normalizeCuePrompt(nextCuePrompt),
+                },
+              }));
+            }
+            window.dispatchEvent(
+              new CustomEvent("posing_photo_metadata_updated", {
+                detail: { poseKey: item.poseKey },
+              }),
+            );
+          }
+        },
+        onProgress: (progress) => {
+          if (isMountedRef.current && libraryAutoTagAbortRef.current === controller) {
+            setLibraryAutoTagProgress(progress);
+          }
+        },
+      });
+
+      if (!isMountedRef.current || libraryAutoTagAbortRef.current !== controller) return;
+      if (summary.rateLimited || summary.aborted) {
+        setLibraryAutoTagNotice({
+          text: summary.rateLimited
+            ? `AI tạm chạm giới hạn quota hoặc mất mạng. Đã gắn tag ${summary.tagged}/${summary.total} ảnh — lần sau bấm tiếp sẽ quét nốt phần còn lại.`
+            : `Đã gắn tag ${summary.tagged}/${summary.total} ảnh — lần sau bấm tiếp sẽ quét nốt phần còn lại.`,
+          isWarning: summary.rateLimited,
+        });
+      } else if (summary.tagged > 0) {
+        setLibraryAutoTagNotice({
+          text:
+            summary.failed > 0
+              ? `✓ AI đã gắn tag ${summary.tagged}/${summary.total} ảnh (${summary.failed} ảnh chưa quét được — lần sau bấm tiếp để quét nốt).`
+              : `✓ AI đã gắn tag xong toàn bộ ${summary.tagged}/${summary.total} ảnh trong thư viện.`,
+        });
+      } else if (summary.failed > 0) {
+        setLibraryAutoTagNotice({
+          text: `Không thể tự gắn tag cho ${summary.failed} ảnh lúc này.`,
+          isWarning: true,
+        });
+      }
+
+      libraryAutoTagNoticeTimerRef.current = window.setTimeout(() => {
+        if (isMountedRef.current) setLibraryAutoTagNotice(null);
+      }, 7000);
+    } finally {
+      if (libraryAutoTagAbortRef.current === controller) {
+        libraryAutoTagAbortRef.current = null;
+        if (isMountedRef.current) {
+          setIsAutoTaggingLibrary(false);
+          setLibraryAutoTagProgress(null);
+          void refreshLocalPhotoMetas();
+        }
+      }
+    }
+  }, [
+    isAutoTaggingLibrary,
+    isAutoTaggingCategory,
+    isOnline,
+    untaggedLibraryItems.length,
+    kyyeuData,
+    canhanData,
+    cloudPhotoMetadataMap,
+    galleryKey,
+    setFlatGalleryPhotos,
+    refreshLocalPhotoMetas,
+  ]);
+
   const handleAutoTagCategory = useCallback(async () => {
-    if (isAutoTaggingCategory || !isOnline || untaggedGalleryItems.length === 0) return;
+    if (isAutoTaggingCategory || isAutoTaggingLibrary || !isOnline || untaggedGalleryItems.length === 0) return;
 
     autoTagAbortRef.current?.abort();
     const controller = new AbortController();
@@ -1650,12 +1901,16 @@ function MainApp() {
     };
 
     try {
-      const summary = await runAutoTagQueue(targetItems, {
-        categoryLabel: currentCategory?.label,
+      const summary = await runFastBatchAutoTagQueue(targetItems, {
+        batchSize: 4,
+        concurrency: 2,
+        delayMs: 250,
         signal: controller.signal,
+        getId: (item) => item.key,
         getSource: (item) =>
           item.localPhoto ? item.localPhoto.thumbBlob || item.localPhoto.blob : item.url || null,
-        onTagged: async (item, result) => {
+        getCategoryLabel: () => currentCategory?.label,
+        onItemTagged: async (item, result) => {
           if (item.localPhoto?.id) {
             const nextCuePrompt = item.cuePrompt || item.localPhoto.cuePrompt || result.cuePrompt;
             const updated = await updateLocalPhotoMetadata(item.localPhoto.id, {
@@ -1663,31 +1918,48 @@ function MainApp() {
               cuePrompt: nextCuePrompt,
             });
             if (updated) {
+              const savedTags = updated.tags ?? result.tags;
+              const savedCue = updated.cuePrompt ?? nextCuePrompt;
               setFlatGalleryPhotos((prev) =>
                 prev.map((photo) =>
                   photo.id === updated.id
-                    ? { ...photo, tags: updated.tags, cuePrompt: updated.cuePrompt }
+                    ? { ...photo, tags: savedTags, cuePrompt: savedCue }
+                    : photo,
+                ),
+              );
+              setLocalPhotoMetas((prev) =>
+                prev.map((photo) =>
+                  photo.id === updated.id
+                    ? { ...photo, tags: savedTags, cuePrompt: savedCue }
                     : photo,
                 ),
               );
             }
             const targetCloudId = updated?.cloudId || item.cloudId;
             if (targetCloudId) {
-              const updater = await getCloudUpdater();
-              const ok = await updater(targetCloudId, {
-                tags: updated?.tags ?? result.tags,
-                cuePrompt: updated?.cuePrompt ?? nextCuePrompt,
-              });
-              if (ok) {
-                setCloudPhotoMetadataMap((prev) => ({
-                  ...prev,
-                  [targetCloudId]: {
-                    tags: normalizePoseTags(updated?.tags ?? result.tags),
-                    cuePrompt: normalizeCuePrompt(updated?.cuePrompt ?? nextCuePrompt),
-                  },
-                }));
-              }
+              const savedTags = normalizePoseTags(updated?.tags ?? result.tags);
+              const savedCue = normalizeCuePrompt(updated?.cuePrompt ?? nextCuePrompt);
+              setCloudPhotoMetadataMap((prev) => ({
+                ...prev,
+                [targetCloudId]: {
+                  tags: savedTags,
+                  cuePrompt: savedCue,
+                },
+              }));
+              void getCloudUpdater()
+                .then((updater) =>
+                  updater(targetCloudId, {
+                    tags: savedTags,
+                    cuePrompt: savedCue,
+                  }),
+                )
+                .catch(() => {});
             }
+            window.dispatchEvent(
+              new CustomEvent("posing_photo_metadata_updated", {
+                detail: { poseKey: galleryKey },
+              }),
+            );
             return;
           }
 
@@ -1708,6 +1980,11 @@ function MainApp() {
                 cuePrompt: normalizeCuePrompt(nextCuePrompt),
               },
             }));
+            window.dispatchEvent(
+              new CustomEvent("posing_photo_metadata_updated", {
+                detail: { poseKey: galleryKey },
+              }),
+            );
           }
         },
         onProgress: (progress) => {
@@ -1750,7 +2027,7 @@ function MainApp() {
         }
       }
     }
-  }, [isAutoTaggingCategory, isOnline, untaggedGalleryItems, currentCategory?.label, setFlatGalleryPhotos]);
+  }, [isAutoTaggingCategory, isAutoTaggingLibrary, isOnline, untaggedGalleryItems, currentCategory?.label, galleryKey, setFlatGalleryPhotos]);
 
   const handleToggleBatchTagMode = useCallback(() => {
     setIsBatchTagMode((prev) => {
@@ -2494,7 +2771,7 @@ function MainApp() {
               {untaggedGalleryItems.length > 0 && (
                 <button
                   type="button"
-                  disabled={!isOnline || isAutoTaggingCategory}
+                  disabled={!isOnline || isAutoTaggingCategory || isAutoTaggingLibrary}
                   onClick={() => void handleAutoTagCategory()}
                   title={
                     !isOnline
@@ -2577,7 +2854,7 @@ function MainApp() {
                   <div className="flex min-w-0 items-center gap-1.5">
                     <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-violet-600 dark:text-violet-400" />
                     <span className="truncate">
-                      AI đang quét {autoTagProgress.done}/{autoTagProgress.total} ảnh...
+                      AI đang quét {autoTagProgress.done}/{autoTagProgress.total} ảnh (4 ảnh/lần)...
                     </span>
                   </div>
                   <button
@@ -2880,6 +3157,98 @@ function MainApp() {
               onOpenCategory={openLibraryCategory}
               onOpenCategoryPhoto={openLibraryCategoryPhoto}
             />
+
+            {(untaggedLibraryItems.length > 0 || isAutoTaggingLibrary || libraryAutoTagNotice) && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-violet-200/80 bg-gradient-to-r from-violet-50/90 via-indigo-50/80 to-white px-3 py-2.5 shadow-2xs dark:border-violet-800/60 dark:from-violet-950/40 dark:via-indigo-950/30 dark:to-zinc-900">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-extrabold text-zinc-900 dark:text-zinc-100">
+                      {isAutoTaggingLibrary && libraryAutoTagProgress
+                        ? `Đang quét ${libraryAutoTagProgress.done}/${libraryAutoTagProgress.total} ảnh`
+                        : untaggedLibraryItems.length > 0
+                        ? `Còn ${untaggedLibraryItems.length} ảnh chưa có Smart Tag`
+                        : "Thư viện đã được gắn Smart Tag"}
+                    </p>
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Quét 1 lần toàn bộ Kỷ Yếu &amp; Concept (4 ảnh/lần) để lọc nhanh theo Smart Tag
+                    </p>
+                  </div>
+
+                  {untaggedLibraryItems.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={!isOnline || isAutoTaggingLibrary || isAutoTaggingCategory}
+                      onClick={() => void handleAutoTagLibrary()}
+                      title={
+                        !isOnline
+                          ? "Cần kết nối mạng để AI quét toàn bộ thư viện"
+                          : "AI tự động phân tích & gắn Smart Tag cho toàn bộ ảnh chưa có tag trong thư viện"
+                      }
+                      className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-3.5 text-xs font-extrabold text-white shadow-xs transition-all hover:from-violet-500 hover:to-indigo-500 active:scale-95 disabled:opacity-60"
+                    >
+                      <Sparkles className={`h-3.5 w-3.5 ${isAutoTaggingLibrary ? "animate-spin" : ""}`} />
+                      <span>
+                        {isAutoTaggingLibrary && libraryAutoTagProgress
+                          ? `Đang quét ${libraryAutoTagProgress.done}/${libraryAutoTagProgress.total}...`
+                          : `AI gắn tag tất cả (${untaggedLibraryItems.length})`}
+                      </span>
+                    </button>
+                  )}
+                </div>
+
+                {isAutoTaggingLibrary && libraryAutoTagProgress && (
+                  <div
+                    role="status"
+                    className="rounded-2xl border border-violet-200 bg-violet-50/90 px-3 py-2.5 text-xs font-semibold text-violet-800 dark:border-violet-800/70 dark:bg-violet-950/50 dark:text-violet-200"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-violet-600 dark:text-violet-400" />
+                        <span className="truncate">
+                          AI đang quét toàn thư viện: {libraryAutoTagProgress.done}/{libraryAutoTagProgress.total} ảnh (4 ảnh/lần)...
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => libraryAutoTagAbortRef.current?.abort()}
+                        className="shrink-0 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:bg-zinc-900 dark:text-rose-300"
+                      >
+                        Dừng
+                      </button>
+                    </div>
+                    <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-violet-200/80 dark:bg-violet-900/60">
+                      <div
+                        className="h-full rounded-full bg-violet-600 transition-all duration-200 dark:bg-violet-400"
+                        style={{
+                          width: `${Math.round((libraryAutoTagProgress.done / Math.max(1, libraryAutoTagProgress.total)) * 100)}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {!isAutoTaggingLibrary && libraryAutoTagNotice && (
+                  <div
+                    role="status"
+                    className={`flex items-center justify-between gap-2 rounded-2xl border px-3 py-2 text-xs font-semibold ${
+                      libraryAutoTagNotice.isWarning
+                        ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200"
+                        : "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200"
+                    }`}
+                  >
+                    <span>{libraryAutoTagNotice.text}</span>
+                    <button
+                      type="button"
+                      onClick={() => setLibraryAutoTagNotice(null)}
+                      aria-label="Đóng thông báo AI quét toàn thư viện"
+                      className="rounded-full p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
 
             {quickAccessCategories.length > 0 && (
               <div className="space-y-1.5">

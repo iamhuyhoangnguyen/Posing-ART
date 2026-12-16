@@ -17,7 +17,7 @@ import { INITIAL_DATA_CANHAN, INITIAL_DATA_KYYEU } from "./src/data/posesData";
 import { appendGalleryPhotoReferences, categoryGalleryKey, createLegacyPoseKeyMap, remapLegacyGalleryPhotos, UNCATEGORIZED_CATEGORY_ID } from "./src/utils/categoryGallery";
 import { stripSeedGalleryPhotosFromCloudCategories } from "./src/utils/seedGalleryPhotos";
 import { resolveServerLwwTimestamp } from "./src/utils/lwwTimestamp";
-import { ALL_POSE_TAGS, normalizeCuePrompt, normalizePoseTags, parseAutoTagJsonText } from "./src/utils/poseTags";
+import { ALL_POSE_TAGS, normalizeCuePrompt, normalizePoseTags, parseAutoTagJsonText, sanitizeAutoTagResult } from "./src/utils/poseTags";
 import {
   buildR2ObjectKey,
   deleteObjectFromR2,
@@ -428,7 +428,9 @@ app.use("/api/auth/login", rateLimit(10, 15 * 60 * 1000));
 app.use("/api/auth/register", rateLimit(10, 60 * 60 * 1000));
 app.use("/api/auth/social", rateLimit(10, 15 * 60 * 1000));
 app.use("/api/cloud/admin/login", rateLimit(5, 15 * 60 * 1000));
-app.use("/api/ai", rateLimit(20, 60 * 60 * 1000));
+app.use("/api/ai/creative-chat", rateLimit(20, 60 * 60 * 1000));
+app.use("/api/ai/analyze-pose", rateLimit(20, 60 * 60 * 1000));
+app.use("/api/ai", rateLimit(200, 60 * 60 * 1000));
 
 app.get("/api/health", asyncRoute(async (_req, res) => {
   res.setHeader("Cache-Control", "no-store");
@@ -3053,6 +3055,198 @@ Chỉ trả về JSON hợp lệ.`;
     console.error("[AI Auto-Tag] failed:", error?.status || error?.code, error?.message);
     return res.status(error?.code === "AI_TIMEOUT" ? 504 : 502).json({
       error: getAiErrorMessage(error, "Không thể tự động gắn tag ảnh lúc này."),
+    });
+  }
+});
+
+// 1c. Batch Auto-Tag Pose (up to 5 images per Gemini request)
+app.post("/api/ai/auto-tag-batch", async (req, res) => {
+  try {
+    const rawItems = req.body?.items;
+    if (!Array.isArray(rawItems) || rawItems.length === 0) {
+      return res.status(400).json({ error: "Thiếu danh sách ảnh items." });
+    }
+    if (rawItems.length > 5) {
+      return res.status(400).json({ error: "Mỗi batch chỉ hỗ trợ tối đa 5 ảnh." });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "Chưa cấu hình API Key trên máy chủ." });
+    }
+
+    const validatedItems: Array<{
+      id: string;
+      mimeType: string;
+      data: string;
+      categoryLabel: string;
+    }> = [];
+    const seenIds = new Set<string>();
+
+    for (const rawItem of rawItems) {
+      if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+        return res.status(400).json({ error: "Phần tử trong items không hợp lệ." });
+      }
+      const { id, imageDataUrl, categoryLabel } = rawItem as {
+        id?: unknown;
+        imageDataUrl?: unknown;
+        categoryLabel?: unknown;
+      };
+      if (typeof id !== "string" || !id.trim() || id.trim().length > 160) {
+        return res.status(400).json({ error: "Thiếu id hợp lệ cho ảnh trong batch." });
+      }
+      const safeId = id.trim().replace(/[\r\n"]+/g, " ").trim();
+      if (!safeId || seenIds.has(safeId)) {
+        return res.status(400).json({ error: "ID ảnh trong batch bị trùng hoặc không hợp lệ." });
+      }
+      seenIds.add(safeId);
+
+      if (typeof imageDataUrl !== "string") {
+        return res.status(400).json({ error: `Thiếu dữ liệu imageDataUrl cho ảnh ${safeId}.` });
+      }
+      const dataUriMatch = imageDataUrl.trim().match(
+        /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i,
+      );
+      if (!dataUriMatch) {
+        return res.status(400).json({ error: "Ảnh không hợp lệ (chỉ hỗ trợ JPEG, PNG, WebP, GIF)." });
+      }
+      if (imageDataUrl.length > MAX_PHOTO_DATA_URL_LENGTH) {
+        return res.status(413).json({ error: PHOTO_TOO_LARGE_ERROR });
+      }
+
+      const rawMime = dataUriMatch[1].toLowerCase();
+      const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+      const data = dataUriMatch[2].replace(/\s+/g, "");
+      const safeCategoryLabel =
+        typeof categoryLabel === "string"
+          ? categoryLabel.trim().replace(/[\r\n"]+/g, " ").slice(0, 80)
+          : "";
+
+      validatedItems.push({
+        id: safeId,
+        mimeType,
+        data,
+        categoryLabel: safeCategoryLabel,
+      });
+    }
+
+    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+    for (const item of validatedItems) {
+      parts.push({
+        text: `[IMAGE id="${item.id}" category="${item.categoryLabel || "Thư viện"}"]`,
+      });
+      parts.push({
+        inlineData: {
+          mimeType: item.mimeType,
+          data: item.data,
+        },
+      });
+    }
+
+    const tagCatalogText = ALL_POSE_TAGS.map((tag) => `- "${tag.id}": ${tag.label} (${tag.groupLabel})`).join("\n");
+    const promptText = `Bạn là trợ lý phân loại ảnh tạo dáng chụp hình chuyên nghiệp.
+Hãy quan sát TỪNG BỨC ẢNH được đánh nhãn [IMAGE id="..." category="..."] ở trên (${validatedItems.length} ảnh) và trả về JSON chuẩn theo đúng schema:
+{
+  "results": [
+    {
+      "id": string,
+      "tags": string[],
+      "cuePrompt": string
+    }
+  ]
+}
+
+QUY TẮC BẮT BUỘC:
+1. Trả về ĐỦ kết quả cho tất cả ${validatedItems.length} ảnh, mỗi phần tử giữ nguyên chính xác "id" như trong nhãn [IMAGE id="..."].
+2. "tags": Với mỗi ảnh, chọn 2 đến 5 tag phù hợp nhất (tối đa 6 tag) CHỈ TỪ DANH SÁCH 13 ID HỢP LỆ SAU:
+${tagCatalogText}
+Tuyệt đối không tự bịa tag ID ngoài 13 ID trên.
+3. "cuePrompt": Với mỗi ảnh, viết 1 câu hô chỉ mẫu cực ngắn bằng tiếng Việt (tối đa 120 ký tự, không vượt quá 140 ký tự) để nhiếp ảnh gia đọc to cho mẫu làm theo ngay tại hiện trường (nêu rõ hành động cụ thể của tay, vai, cằm hoặc ánh mắt; không dùng câu sáo rỗng).
+
+Chỉ trả về JSON hợp lệ.`;
+    parts.push({ text: promptText });
+
+    const modelsToTry = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"];
+    let activeModelIndex = 0;
+    const activeModel = () => modelsToTry[activeModelIndex];
+
+    const response = await withGeminiUnavailableRetry(
+      () =>
+        withAiTimeout(
+          ai.models.generateContent({
+            model: activeModel(),
+            contents: { parts },
+            config: {
+              responseMimeType: "application/json",
+            },
+          }),
+          25_000,
+        ),
+      {
+        onRetry: (retryNumber, delayMs) => {
+          activeModelIndex = Math.min(retryNumber, modelsToTry.length - 1);
+          console.warn(
+            `[AI Auto-Tag Batch] ${activeModel()} retry ${retryNumber}/2 after Gemini 503/UNAVAILABLE; wait ${delayMs}ms`,
+          );
+        },
+      },
+    );
+
+    const rawText = String(response?.text || "").trim();
+    const withoutFences = rawText
+      .replace(/^```(?:json)?\s*/i, "")
+      .replace(/\s*```$/i, "")
+      .trim();
+
+    let parsedJson: unknown = null;
+    try {
+      parsedJson = withoutFences ? JSON.parse(withoutFences) : null;
+    } catch {
+      const jsonMatch = withoutFences.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          parsedJson = JSON.parse(jsonMatch[0]);
+        } catch {
+          parsedJson = null;
+        }
+      }
+    }
+
+    const rawResults = Array.isArray(parsedJson)
+      ? parsedJson
+      : parsedJson && typeof parsedJson === "object" && Array.isArray((parsedJson as { results?: unknown }).results)
+      ? (parsedJson as { results: unknown[] }).results
+      : [];
+
+    const byId = new Map<string, { id: string; tags: string[]; cuePrompt: string }>();
+    for (const entry of rawResults) {
+      if (!entry || typeof entry !== "object") continue;
+      const entryId = typeof (entry as { id?: unknown }).id === "string" ? (entry as { id: string }).id.trim() : "";
+      if (!entryId || !seenIds.has(entryId) || byId.has(entryId)) continue;
+      const sanitized = sanitizeAutoTagResult(entry);
+      byId.set(entryId, {
+        id: entryId,
+        tags: sanitized.tags,
+        cuePrompt: sanitized.cuePrompt,
+      });
+    }
+
+    const results = validatedItems.map(
+      (item) => byId.get(item.id) ?? { id: item.id, tags: [], cuePrompt: "" },
+    );
+
+    return res.json({
+      success: true,
+      results,
+    });
+  } catch (error: any) {
+    if (isGeminiRateLimitError(error)) {
+      return res.status(429).json({
+        error: "AI tạm chạm giới hạn quota, vui lòng thử lại sau ít phút",
+        rateLimited: true,
+      });
+    }
+    console.error("[AI Auto-Tag Batch] failed:", error?.status || error?.code, error?.message);
+    return res.status(error?.code === "AI_TIMEOUT" ? 504 : 502).json({
+      error: getAiErrorMessage(error, "Không thể tự động gắn tag hàng loạt lúc này."),
     });
   }
 });

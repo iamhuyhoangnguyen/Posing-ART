@@ -54,19 +54,43 @@ export const HomeLibraryTools: React.FC<HomeLibraryToolsProps> = ({
       return;
     }
     let cancelled = false;
-    setIsLoadingPhotos(true);
-    void getAllPhotos()
-      .then((photos) => {
-        if (!cancelled) setLocalPhotos(photos);
-      })
-      .catch(() => {
-        if (!cancelled) setLocalPhotos([]);
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoadingPhotos(false);
-      });
+    let loading = false;
+    let needsReload = false;
+
+    const loadPhotos = (showSpinner: boolean) => {
+      if (loading) {
+        needsReload = true;
+        return;
+      }
+      loading = true;
+      if (showSpinner) setIsLoadingPhotos(true);
+      void getAllPhotos()
+        .then((photos) => {
+          if (!cancelled) setLocalPhotos(photos);
+        })
+        .catch(() => {
+          if (!cancelled && showSpinner) setLocalPhotos([]);
+        })
+        .finally(() => {
+          loading = false;
+          if (!cancelled && showSpinner) setIsLoadingPhotos(false);
+          if (!cancelled && needsReload) {
+            needsReload = false;
+            loadPhotos(false);
+          }
+        });
+    };
+
+    loadPhotos(true);
+    const handleRefresh = () => {
+      if (!cancelled) loadPhotos(false);
+    };
+    window.addEventListener("posing_photo_metadata_updated", handleRefresh);
+    window.addEventListener("cloud_photo_saved", handleRefresh);
     return () => {
       cancelled = true;
+      window.removeEventListener("posing_photo_metadata_updated", handleRefresh);
+      window.removeEventListener("cloud_photo_saved", handleRefresh);
     };
   }, [selectedTags.length]);
 

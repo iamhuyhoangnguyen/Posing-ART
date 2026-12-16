@@ -2,8 +2,16 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-import { autoTagPhotoSource, runAutoTagQueue } from "../src/services/autoTagService";
+import {
+  autoTagPhotoBatch,
+  autoTagPhotoSource,
+  runAutoTagQueue,
+  runFastBatchAutoTagQueue,
+} from "../src/services/autoTagService";
 import { isGeminiRateLimitError } from "../src/services/geminiRetry";
+import { collectUntaggedLibraryPhotos } from "../src/utils/batchHelpers";
+import { categoryGalleryKey } from "../src/utils/categoryGallery";
+import type { CategoryItem } from "../src/types";
 import {
   MAX_AUTO_TAGS_PER_PHOTO,
   MAX_CUE_PROMPT_LENGTH,
@@ -227,4 +235,247 @@ test("autoTagPhotoSource passes AbortSignal to fetch and forwards parent abort",
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test("runFastBatchAutoTagQueue chunks items by batchSize=4, runs 2 workers concurrently, and saves each tagged item", async () => {
+  const items = Array.from({ length: 10 }, (_, idx) => ({
+    id: `photo-${idx + 1}`,
+    src: `data:image/jpeg;base64,IMG${idx + 1}`,
+    cat: idx < 5 ? "Kỷ yếu" : "Concept",
+  }));
+
+  const batchSizes: number[] = [];
+  const taggedIds: string[] = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+
+  const summary = await runFastBatchAutoTagQueue(items, {
+    batchSize: 4,
+    concurrency: 2,
+    delayMs: 0,
+    getId: (item) => item.id,
+    getSource: (item) => item.src,
+    getCategoryLabel: (item) => item.cat,
+    batchTagger: async (entries) => {
+      batchSizes.push(entries.length);
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight -= 1;
+      return {
+        ok: true,
+        results: entries.map((entry) => ({
+          id: entry.id,
+          ok: true,
+          tags: ["dung", "ngoai-troi"],
+          cuePrompt: "Xoay vai 30 độ, nhìn hướng nắng.",
+        })),
+      };
+    },
+    onItemTagged: (item) => {
+      taggedIds.push(item.id);
+    },
+  });
+
+  assert.deepEqual(batchSizes.sort((a, b) => b - a), [4, 4, 2]);
+  assert.equal(maxConcurrent, 2);
+  assert.equal(taggedIds.length, 10);
+  assert.deepEqual(summary, {
+    done: 10,
+    total: 10,
+    tagged: 10,
+    failed: 0,
+    rateLimited: false,
+    aborted: false,
+  });
+});
+
+test("runFastBatchAutoTagQueue stops cleanly on AbortController.abort() and rateLimited: true (429)", async () => {
+  const items = Array.from({ length: 8 }, (_, idx) => ({
+    id: `p${idx + 1}`,
+    src: `data:image/jpeg;base64,D${idx + 1}`,
+  }));
+
+  // Case 1: AbortController.abort()
+  const controller = new AbortController();
+  const savedOnAbort: string[] = [];
+  const abortSummary = await runFastBatchAutoTagQueue(items, {
+    batchSize: 4,
+    concurrency: 1,
+    delayMs: 0,
+    signal: controller.signal,
+    getId: (item) => item.id,
+    getSource: (item) => item.src,
+    batchTagger: async (entries) => {
+      controller.abort();
+      return {
+        ok: true,
+        results: entries.map((entry) => ({
+          id: entry.id,
+          ok: true,
+          tags: ["ngoi"],
+          cuePrompt: "Hạ cằm nhẹ.",
+        })),
+      };
+    },
+    onItemTagged: (item) => {
+      savedOnAbort.push(item.id);
+    },
+  });
+  assert.equal(abortSummary.aborted, true);
+  assert.equal(savedOnAbort.length, 0);
+
+  // Case 2: rateLimited: true on batch 2
+  const savedOn429: string[] = [];
+  let calls = 0;
+  const rateLimitSummary = await runFastBatchAutoTagQueue(items, {
+    batchSize: 4,
+    concurrency: 1,
+    delayMs: 0,
+    getId: (item) => item.id,
+    getSource: (item) => item.src,
+    batchTagger: async (entries) => {
+      calls += 1;
+      if (calls === 2) {
+        return {
+          ok: false,
+          results: [],
+          rateLimited: true,
+          error: "AI tạm chạm giới hạn quota",
+        };
+      }
+      return {
+        ok: true,
+        results: entries.map((entry) => ({
+          id: entry.id,
+          ok: true,
+          tags: ["dung", "1-nguoi"],
+          cuePrompt: "Thả lỏng vai.",
+        })),
+      };
+    },
+    onItemTagged: (item) => {
+      savedOn429.push(item.id);
+    },
+  });
+
+  assert.equal(calls, 2);
+  assert.equal(rateLimitSummary.rateLimited, true);
+  assert.equal(rateLimitSummary.tagged, 4);
+  assert.equal(savedOn429.length, 4);
+});
+
+test("autoTagPhotoBatch falls back to /api/ai/auto-tag-pose when /api/ai/auto-tag-batch returns 404", async () => {
+  const originalFetch = globalThis.fetch;
+  const calledUrls: string[] = [];
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      calledUrls.push(url);
+      if (url.endsWith("/api/ai/auto-tag-batch")) {
+        return new Response(JSON.stringify({ error: "Not found" }), {
+          status: 404,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({ success: true, tags: ["dung", "ngoai-troi"], cuePrompt: "Nghiêng đầu nhẹ." }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const batchRes = await autoTagPhotoBatch([
+      { id: "a1", source: "data:image/jpeg;base64,/9j/4AAQ", categoryLabel: "Kỷ yếu" },
+      { id: "a2", source: "data:image/jpeg;base64,/9j/4AAQ", categoryLabel: "Kỷ yếu" },
+    ]);
+
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchRes.results.length, 2);
+    assert.equal(calledUrls[0].endsWith("/api/ai/auto-tag-batch"), true);
+    assert.equal(calledUrls[1].endsWith("/api/ai/auto-tag-pose"), true);
+    assert.equal(calledUrls[2].endsWith("/api/ai/auto-tag-pose"), true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("collectUntaggedLibraryPhotos gathers untagged local and cloud photos across all categories without duplicates", () => {
+  const kyyeuData: CategoryItem[] = [
+    {
+      id: "don-nu",
+      label: "Đơn Nữ",
+      poses: [],
+      images: [
+        { id: "img-c1", photoId: "cloud-1" }, // matched with local photo 1 (untagged)
+        { id: "img-c2", photoId: "cloud-2" }, // tagged via cloudPhotoMetadataMap
+        { id: "img-c3", photoId: "cloud-3" }, // cloud-only untagged
+        { id: "img-static", imageUrl: "https://example.com/static.jpg" }, // static placeholder -> skipped
+      ],
+    },
+  ];
+  const canhanData: CategoryItem[] = [
+    {
+      id: "san-vuon",
+      label: "Sân Vườn",
+      poses: [],
+      images: [],
+    },
+  ];
+
+  const localPhotos = [
+    {
+      id: 1,
+      poseKey: categoryGalleryKey("kyyeu", "don-nu"),
+      cloudId: "cloud-1",
+      tags: [],
+    },
+    {
+      id: 2,
+      poseKey: categoryGalleryKey("canhan", "san-vuon"),
+      tags: undefined, // local-only untagged
+    },
+    {
+      id: 3,
+      poseKey: categoryGalleryKey("canhan", "san-vuon"),
+      tags: ["dung"], // already tagged -> skipped
+    },
+  ];
+
+  const untagged = collectUntaggedLibraryPhotos({
+    kyyeuData,
+    canhanData,
+    localPhotos,
+    cloudPhotoMetadataMap: {
+      "cloud-2": { tags: ["ngoi"], cuePrompt: "Ngồi nghiêng." },
+    },
+  });
+
+  assert.deepEqual(
+    untagged.map((item) => ({ key: item.key, categoryLabel: item.categoryLabel })),
+    [
+      { key: "photo:cloud-1", categoryLabel: "Đơn Nữ" },
+      { key: "photo:cloud-3", categoryLabel: "Đơn Nữ" },
+      { key: "local:2", categoryLabel: "Sân Vườn" },
+    ],
+  );
+});
+
+test("server.ts exposes POST /api/ai/auto-tag-batch with max 5 items, Gemini batch prompt, sanitization, and 429 handling", () => {
+  const serverPath = path.resolve(process.cwd(), "server.ts");
+  const source = fs.readFileSync(serverPath, "utf8");
+  const routeMatch = source.match(/app\.post\("\/api\/ai\/auto-tag-batch"[\s\S]*?\r?\n\}\);/);
+  assert.ok(routeMatch, "Expected POST /api/ai/auto-tag-batch route in server.ts");
+
+  const routeSource = routeMatch[0];
+  assert.ok(routeSource.includes("rawItems.length > 5"));
+  assert.ok(routeSource.includes("jpeg|jpg|png|webp|gif"));
+  assert.ok(routeSource.includes("[IMAGE id="));
+  assert.match(routeSource, /withGeminiUnavailableRetry/);
+  assert.match(routeSource, /responseMimeType:\s*"application\/json"/);
+  assert.match(routeSource, /sanitizeAutoTagResult/);
+  assert.match(routeSource, /isGeminiRateLimitError/);
+  assert.match(routeSource, /res\.status\(429\)\.json\(\{[\s\S]*?rateLimited:\s*true/);
+  assert.ok(routeSource.includes('"gemini-3.1-flash-lite"'));
+  assert.ok(routeSource.includes('"gemini-3-flash-preview"'));
+  assert.ok(routeSource.includes("25_000"));
 });
