@@ -38,6 +38,33 @@ export function isGeminiUnavailableError(error: unknown): boolean {
   return false;
 }
 
+/** Detects Gemini HTTP 429 / RESOURCE_EXHAUSTED quota errors. */
+export function isGeminiRateLimitError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const value = error as Record<string, any>;
+  const nested = value.error && typeof value.error === "object" ? (value.error as Record<string, any>) : {};
+  const numericStatuses = [value.status, value.code, value.response?.status, nested.code]
+    .map(readStatus)
+    .filter((status): status is number => status !== null);
+
+  if (numericStatuses.includes(429)) return true;
+  if ([value.status, value.code, nested.status].some((status) => String(status).toUpperCase() === "RESOURCE_EXHAUSTED")) {
+    return true;
+  }
+
+  if (typeof value.message === "string") {
+    try {
+      const parsed = JSON.parse(value.message) as { error?: { code?: unknown; status?: unknown } };
+      if (readStatus(parsed.error?.code) === 429) return true;
+      if (String(parsed.error?.status || "").toUpperCase() === "RESOURCE_EXHAUSTED") return true;
+    } catch {
+      // Fall through to regex check on raw message
+    }
+    if (/\b429\b|RESOURCE_EXHAUSTED|quota/i.test(value.message)) return true;
+  }
+  return false;
+}
+
 /** Retries only Gemini 503/UNAVAILABLE responses, with bounded backoff. */
 export async function withGeminiUnavailableRetry<T>(
   operation: () => Promise<T>,

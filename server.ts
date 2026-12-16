@@ -11,13 +11,13 @@ import { MongoClient } from "mongodb";
 import sharp from "sharp";
 import type { Collection, Db } from "mongodb";
 import { buildPoseAdvisorPrompt, parsePoseAdvisorResponse } from "./src/services/poseAdvisorService";
-import { withGeminiUnavailableRetry } from "./src/services/geminiRetry";
+import { isGeminiRateLimitError, withGeminiUnavailableRetry } from "./src/services/geminiRetry";
 import { APP_RELEASE_DATE, APP_VERSION, CURRENT_RELEASE_NOTES } from "./src/version";
 import { INITIAL_DATA_CANHAN, INITIAL_DATA_KYYEU } from "./src/data/posesData";
 import { appendGalleryPhotoReferences, categoryGalleryKey, createLegacyPoseKeyMap, remapLegacyGalleryPhotos, UNCATEGORIZED_CATEGORY_ID } from "./src/utils/categoryGallery";
 import { stripSeedGalleryPhotosFromCloudCategories } from "./src/utils/seedGalleryPhotos";
 import { resolveServerLwwTimestamp } from "./src/utils/lwwTimestamp";
-import { normalizeCuePrompt, normalizePoseTags } from "./src/utils/poseTags";
+import { ALL_POSE_TAGS, normalizeCuePrompt, normalizePoseTags, parseAutoTagJsonText } from "./src/utils/poseTags";
 import {
   buildR2ObjectKey,
   deleteObjectFromR2,
@@ -2954,6 +2954,106 @@ app.post("/api/ai/analyze-pose", async (req, res) => {
     console.error("Pose analysis error:", error);
     res.status(error?.code === "AI_TIMEOUT" ? 504 : 502).json({
       error: getAiErrorMessage(error, "Đã xảy ra lỗi khi phân tích ảnh tư thế."),
+    });
+  }
+});
+
+// 1b. Auto-Tag Pose & Generate Short Cue Prompt
+app.post("/api/ai/auto-tag-pose", async (req, res) => {
+  try {
+    const { imageDataUrl, categoryLabel } = req.body || {};
+    if (typeof imageDataUrl !== "string") {
+      return res.status(400).json({ error: "Thiếu dữ liệu ảnh imageDataUrl." });
+    }
+    const dataUriMatch = imageDataUrl.trim().match(
+      /^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i,
+    );
+    if (!dataUriMatch) {
+      return res.status(400).json({ error: "Ảnh không hợp lệ (chỉ hỗ trợ JPEG, PNG, WebP, GIF)." });
+    }
+    if (imageDataUrl.length > MAX_PHOTO_DATA_URL_LENGTH) {
+      return res.status(413).json({ error: PHOTO_TOO_LARGE_ERROR });
+    }
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({ error: "Chưa cấu hình API Key trên máy chủ." });
+    }
+
+    const rawMime = dataUriMatch[1].toLowerCase();
+    const actualMimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+    const cleanBase64 = dataUriMatch[2].replace(/\s+/g, "");
+    const safeCategoryLabel = typeof categoryLabel === "string" ? categoryLabel.trim().slice(0, 80) : "";
+
+    const tagCatalogText = ALL_POSE_TAGS.map((tag) => `- "${tag.id}": ${tag.label} (${tag.groupLabel})`).join("\n");
+    const promptText = `Bạn là trợ lý phân loại ảnh tạo dáng chụp hình chuyên nghiệp.
+Hãy quan sát bức ảnh mẫu tạo dáng${safeCategoryLabel ? ` (thuộc danh mục "${safeCategoryLabel}")` : ""} và trả về JSON chuẩn theo đúng schema:
+{
+  "tags": string[],
+  "cuePrompt": string
+}
+
+QUY TẮC BẮT BUỘC:
+1. "tags": Chọn 2 đến 5 tag phù hợp nhất (tối đa 6 tag) CHỈ TỪ DANH SÁCH 13 ID HỢP LỆ SAU:
+${tagCatalogText}
+Tuyệt đối không tự bịa tag ID ngoài 13 ID trên.
+
+2. "cuePrompt": Viết 1 câu hô chỉ mẫu cực ngắn bằng tiếng Việt (tối đa 120 ký tự, không vượt quá 140 ký tự) để nhiếp ảnh gia đọc to cho mẫu làm theo ngay tại hiện trường (nêu rõ hành động cụ thể của tay, vai, cằm hoặc ánh mắt; không dùng câu sáo rỗng).
+
+Chỉ trả về JSON hợp lệ.`;
+
+    const modelsToTry = ["gemini-3.6-flash", "gemini-3.8-flash"];
+    let activeModelIndex = 0;
+    const activeModel = () => modelsToTry[activeModelIndex];
+
+    const response = await withGeminiUnavailableRetry(
+      () =>
+        withAiTimeout(
+          ai.models.generateContent({
+            model: activeModel(),
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: actualMimeType,
+                    data: cleanBase64,
+                  },
+                },
+                {
+                  text: promptText,
+                },
+              ],
+            },
+            config: {
+              responseMimeType: "application/json",
+            },
+          }),
+          30_000,
+        ),
+      {
+        onRetry: (retryNumber, delayMs) => {
+          activeModelIndex = Math.min(retryNumber, modelsToTry.length - 1);
+          console.warn(
+            `[AI Auto-Tag] ${activeModel()} retry ${retryNumber}/2 after Gemini 503/UNAVAILABLE; wait ${delayMs}ms`,
+          );
+        },
+      },
+    );
+
+    const parsed = parseAutoTagJsonText(response?.text || "");
+    return res.json({
+      success: true,
+      tags: parsed.tags,
+      cuePrompt: parsed.cuePrompt,
+    });
+  } catch (error: any) {
+    if (isGeminiRateLimitError(error)) {
+      return res.status(429).json({
+        error: "AI tạm chạm giới hạn quota, vui lòng thử lại sau ít phút",
+        rateLimited: true,
+      });
+    }
+    console.error("[AI Auto-Tag] failed:", error?.status || error?.code, error?.message);
+    return res.status(error?.code === "AI_TIMEOUT" ? 504 : 502).json({
+      error: getAiErrorMessage(error, "Không thể tự động gắn tag ảnh lúc này."),
     });
   }
 });

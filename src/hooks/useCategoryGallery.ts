@@ -53,13 +53,30 @@ export function useCategoryGallery({
   }, [galleryKey, isCategoryDetailOpen, categoryImages]);
 
   useEffect(() => {
-    if (!galleryKey) return;
+    if (!galleryKey || !isCategoryDetailOpen) return;
+    let cancelled = false;
     const refresh = () => {
-      void getPhotosForPose(galleryKey).then(setFlatGalleryPhotos);
+      if (!isCategoryDetailOpen || cancelled) return;
+      void getPhotosForPose(galleryKey).then((photos) => {
+        if (cancelled) return;
+        setFlatGalleryPhotos(photos);
+      });
+    };
+    const handleMetadataUpdated = (event: Event) => {
+      if (!isCategoryDetailOpen || cancelled) return;
+      const detail = (event as CustomEvent<{ poseKey?: string }>).detail;
+      if (!detail?.poseKey || detail.poseKey === galleryKey) {
+        refresh();
+      }
     };
     window.addEventListener("cloud_photo_saved", refresh);
-    return () => window.removeEventListener("cloud_photo_saved", refresh);
-  }, [galleryKey]);
+    window.addEventListener("posing_photo_metadata_updated", handleMetadataUpdated);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("cloud_photo_saved", refresh);
+      window.removeEventListener("posing_photo_metadata_updated", handleMetadataUpdated);
+    };
+  }, [galleryKey, isCategoryDetailOpen]);
 
   const refreshCategoryGalleryPhotos = useCallback(async () => {
     await onRefreshPhotoCountsRef.current();

@@ -63,6 +63,38 @@ const POSE_TAG_LABEL_MAP = new Map<string, string>(
 );
 
 export const MAX_CUE_PROMPT_LENGTH = 140;
+export const MAX_AUTO_TAGS_PER_PHOTO = 6;
+export const VALID_AUTO_TAG_IDS: readonly string[] = ALL_POSE_TAGS.map((tag) => tag.id);
+const VALID_AUTO_TAG_SET = new Set<string>(VALID_AUTO_TAG_IDS);
+
+export function sanitizeAutoTagResult(input: unknown): { tags: string[]; cuePrompt: string } {
+  const obj = input && typeof input === "object" ? (input as Record<string, unknown>) : {};
+  const tags = normalizePoseTags(obj.tags)
+    .filter((id) => VALID_AUTO_TAG_SET.has(id))
+    .slice(0, MAX_AUTO_TAGS_PER_PHOTO);
+  const cuePrompt = normalizeCuePrompt(obj.cuePrompt);
+  return { tags, cuePrompt };
+}
+
+export function parseAutoTagJsonText(rawText: string): { tags: string[]; cuePrompt: string } {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return { tags: [], cuePrompt: "" };
+  const withoutFences = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  try {
+    return sanitizeAutoTagResult(JSON.parse(withoutFences));
+  } catch {
+    const jsonMatch = withoutFences.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) return { tags: [], cuePrompt: "" };
+    try {
+      return sanitizeAutoTagResult(JSON.parse(jsonMatch[0]));
+    } catch {
+      return { tags: [], cuePrompt: "" };
+    }
+  }
+}
 
 export function normalizePoseTags(tags?: unknown): string[] {
   if (!Array.isArray(tags)) return [];

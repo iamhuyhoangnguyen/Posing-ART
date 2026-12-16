@@ -2,6 +2,7 @@
 // Coordinates synchronization between local IndexedDB and server-backed Cloud Drive
 import {
   getAllPhotos,
+  getPhotosForPose,
   openDatabase,
   updatePhotoCloudState,
   updateLocalPhotoMedia,
@@ -147,6 +148,16 @@ export async function syncPendingLocalPhotos(): Promise<number> {
       );
       if (result.success && result.cloudId) {
         await updatePhotoCloudState(photo.id, syncId, result.cloudId);
+        // If background auto-tag wrote tags/cuePrompt while the image upload was in flight, sync them now.
+        if (!photo.tags?.length || !photo.cuePrompt) {
+          const latest = (await getPhotosForPose(photo.poseKey)).find((item) => item.id === photo.id);
+          if (latest && (latest.tags?.length || latest.cuePrompt)) {
+            void updateCloudPhotoMetadata(result.cloudId, {
+              ...(latest.tags?.length ? { tags: latest.tags } : {}),
+              ...(latest.cuePrompt ? { cuePrompt: latest.cuePrompt } : {}),
+            });
+          }
+        }
         window.dispatchEvent(new CustomEvent("cloud_photo_saved", { detail: { poseKey: photo.poseKey } }));
         uploaded += 1;
       }

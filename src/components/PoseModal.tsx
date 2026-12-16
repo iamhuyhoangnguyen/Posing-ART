@@ -21,7 +21,8 @@ import {
   Square,
 } from "lucide-react";
 import { PoseItem, PhotoRecord, UserAccount } from "../types";
-import { getPhotosForPose, addPhoto, addPhotos, deletePhoto, MAX_PHOTOS_PER_TOPIC, PhotoLimitError } from "../utils/db";
+import { getPhotosForPose, addPhoto, addPhotos, deletePhoto, updateLocalPhotoMetadata, MAX_PHOTOS_PER_TOPIC, PhotoLimitError } from "../utils/db";
+import { runAutoTagQueue } from "../services/autoTagService";
 import { pickImageFiles, saveImageToDevice, shareImageToDevice } from "../services/platformService";
 import {
   getPinterestSearchUrl,
@@ -71,6 +72,8 @@ export const PoseModal: React.FC<PoseModalProps> = ({
   const [openPhotoMenuId, setOpenPhotoMenuId] = useState<number | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
+  const [autoTagProgress, setAutoTagProgress] = useState<{ done: number; total: number } | null>(null);
+  const isMountedRef = useRef(true);
   const fileDragDepth = useRef(0);
   const photosWithUrls = useMemo(
     () => photos.map((photo) => ({ photo, url: URL.createObjectURL(photo.thumbBlob || photo.blob) })),
@@ -99,6 +102,10 @@ export const PoseModal: React.FC<PoseModalProps> = ({
 
   useEffect(() => {
     setCurrentUser(getCurrentUser());
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -159,12 +166,109 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     }
   };
 
+  const triggerBackgroundAutoTag = (addedIds: number[], targetPoseKey: string, targetCategoryName: string) => {
+    if (!addedIds.length || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+
+    const controller = new AbortController();
+    const handleOffline = () => controller.abort();
+    window.addEventListener("offline", handleOffline);
+
+    void (async () => {
+      try {
+        const latestPhotos = await getPhotosForPose(targetPoseKey);
+        const addedSet = new Set(addedIds);
+        const targets = latestPhotos.filter(
+          (photo) => addedSet.has(photo.id) && (!photo.tags || photo.tags.length === 0),
+        );
+        if (!targets.length || controller.signal.aborted) return;
+
+        if (isMountedRef.current) {
+          setAutoTagProgress({ done: 0, total: targets.length });
+        }
+        window.dispatchEvent(
+          new CustomEvent("posing_background_autotag_status", {
+            detail: { poseKey: targetPoseKey, active: true, done: 0, total: targets.length },
+          }),
+        );
+
+        await runAutoTagQueue(targets, {
+          categoryLabel: targetCategoryName,
+          signal: controller.signal,
+          getSource: (photo) => photo.thumbBlob || photo.blob,
+          onTagged: async (photo, result) => {
+            const nextCuePrompt = photo.cuePrompt || result.cuePrompt;
+            const updated = await updateLocalPhotoMetadata(photo.id, {
+              tags: result.tags,
+              cuePrompt: nextCuePrompt,
+            });
+            if (updated && isMountedRef.current) {
+              setPhotos((prev) =>
+                prev.map((item) =>
+                  item.id === updated.id
+                    ? { ...item, tags: updated.tags, cuePrompt: updated.cuePrompt }
+                    : item,
+                ),
+              );
+            }
+            const targetCloudId = updated?.cloudId || photo.cloudId;
+            if (targetCloudId) {
+              import("../utils/cloudSync")
+                .then(({ updateCloudPhotoMetadata }) =>
+                  updateCloudPhotoMetadata(targetCloudId, {
+                    tags: updated?.tags ?? result.tags,
+                    cuePrompt: updated?.cuePrompt ?? nextCuePrompt,
+                  }),
+                )
+                .catch(() => {});
+            }
+            window.dispatchEvent(
+              new CustomEvent("posing_photo_metadata_updated", {
+                detail: { poseKey: targetPoseKey },
+              }),
+            );
+          },
+          onProgress: (progress) => {
+            if (progress.rateLimited || controller.signal.aborted) {
+              if (isMountedRef.current) setAutoTagProgress(null);
+              window.dispatchEvent(
+                new CustomEvent("posing_background_autotag_status", {
+                  detail: { poseKey: targetPoseKey, active: false, done: progress.done, total: progress.total },
+                }),
+              );
+              return;
+            }
+            if (isMountedRef.current) {
+              setAutoTagProgress({ done: progress.done, total: progress.total });
+            }
+            window.dispatchEvent(
+              new CustomEvent("posing_background_autotag_status", {
+                detail: { poseKey: targetPoseKey, active: true, done: progress.done, total: progress.total },
+              }),
+            );
+          },
+        });
+      } catch {
+        // Silent background fail-safe so offline/transient errors never disturb photo upload UX
+      } finally {
+        window.removeEventListener("offline", handleOffline);
+        if (isMountedRef.current) {
+          setAutoTagProgress(null);
+        }
+        window.dispatchEvent(
+          new CustomEvent("posing_background_autotag_status", {
+            detail: { poseKey: targetPoseKey, active: false, done: 0, total: 0 },
+          }),
+        );
+      }
+    })();
+  };
+
   const handleAddSinglePhoto = async (file: File | Blob) => {
     const user = getCurrentUser();
     const isAdmin = isCurrentUserAdmin();
     const uploaderRole = isAdmin ? "admin" : "member";
     const uploadedBy = user ? user.name : "Tài khoản con";
-    await addPhoto(poseKey, file, undefined, undefined, {
+    const addedId = await addPhoto(poseKey, file, undefined, undefined, {
       uploadedBy,
       uploaderRole,
       reservedImageCount: isCategoryGallery ? reservedImageCount : 0,
@@ -172,7 +276,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
 
     await loadPhotos();
     onPhotosUpdated();
-
+    triggerBackgroundAutoTag([addedId], poseKey, categoryName);
   };
 
   const handleUploadFiles = async (files: File[]) => {
@@ -198,7 +302,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     const isAdmin = isCurrentUserAdmin();
     setUploadProgress({ done: 0, total: files.length });
     try {
-      await addPhotos(poseKey, files, undefined, undefined, {
+      const addedIds = await addPhotos(poseKey, files, undefined, undefined, {
         uploadedBy: user?.name || "Tài khoản con",
         uploaderRole: isAdmin ? "admin" : "member",
         reservedImageCount: isCategoryGallery ? reservedImageCount : 0,
@@ -208,6 +312,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
       onPhotosUpdated();
       setPasteToast(`✓ Đã thêm ${files.length} ảnh vào chủ đề.`);
       setTimeout(() => setPasteToast(null), 4000);
+      triggerBackgroundAutoTag(addedIds, poseKey, categoryName);
     } catch (error) {
       console.error("Bulk photo upload failed:", error);
       setPasteToast(error instanceof PhotoLimitError
@@ -530,6 +635,18 @@ export const PoseModal: React.FC<PoseModalProps> = ({
                     style={{ width: `${Math.round((uploadProgress.done / Math.max(1, uploadProgress.total)) * 100)}%` }}
                   />
                 </div>
+              </div>
+            )}
+
+            {autoTagProgress && (
+              <div
+                role="status"
+                className="flex items-center gap-2 rounded-xl border border-violet-200 bg-violet-50/90 px-3 py-2 text-xs font-semibold text-violet-800 dark:border-violet-800/60 dark:bg-violet-950/50 dark:text-violet-200"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-violet-600 dark:text-violet-400" />
+                <span className="truncate">
+                  AI đang tự gắn tag ảnh mới ({Math.min(autoTagProgress.done + 1, autoTagProgress.total)}/{autoTagProgress.total})...
+                </span>
               </div>
             )}
 

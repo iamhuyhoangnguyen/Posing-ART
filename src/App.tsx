@@ -105,6 +105,7 @@ import {
   togglePinnedCategory,
 } from "./utils/categoryPriority";
 import { useCategoryGallery } from "./hooks/useCategoryGallery";
+import { runAutoTagQueue, type AutoTagQueueProgress } from "./services/autoTagService";
 const ShotlistShareView = lazy(() => import("./components/ShotlistShareView").then((module) => ({ default: module.ShotlistShareView })));
 
 type CoverSectionKey = "kyyeu" | "canhan";
@@ -323,6 +324,7 @@ function MainApp() {
   const [activeCanhanCatIdx, setActiveCanhanCatIdx] = useState(0);
   const [isCategoryDetailOpen, setIsCategoryDetailOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(() => !navigator.onLine);
+  const isOnline = !isOffline;
   const [storageQuotaWarning, setStorageQuotaWarning] = useState(false);
 
   // Search query & filter status
@@ -383,6 +385,12 @@ function MainApp() {
   const [batchTagsToAdd, setBatchTagsToAdd] = useState<string[]>([]);
   const [isApplyingBatchTags, setIsApplyingBatchTags] = useState(false);
   const [batchTagNotice, setBatchTagNotice] = useState<{ text: string; isWarning?: boolean } | null>(null);
+  const [isAutoTaggingCategory, setIsAutoTaggingCategory] = useState(false);
+  const [autoTagProgress, setAutoTagProgress] = useState<AutoTagQueueProgress | null>(null);
+  const [autoTagNotice, setAutoTagNotice] = useState<{ text: string; isWarning?: boolean } | null>(null);
+  const [backgroundAutoTagToast, setBackgroundAutoTagToast] = useState<{ done: number; total: number } | null>(null);
+  const autoTagAbortRef = useRef<AbortController | null>(null);
+  const autoTagNoticeTimerRef = useRef<number | null>(null);
   const [coverToast, setCoverToast] = useState<{ text: string; isError?: boolean } | null>(null);
   const coverToastTimerRef = useRef<number | null>(null);
   const isMountedRef = useRef(true);
@@ -806,13 +814,28 @@ function MainApp() {
       setRecentPoseViews(updatedViews);
       setDoneVersion((version) => version + 1);
     };
+    const handleBackgroundAutoTagStatus = (event: Event) => {
+      const detail = (event as CustomEvent<{ active?: boolean; done?: number; total?: number }>).detail;
+      if (!detail?.active || !detail.total) {
+        setBackgroundAutoTagToast(null);
+      } else {
+        setBackgroundAutoTagToast({ done: detail.done || 0, total: detail.total });
+      }
+    };
     window.addEventListener("cloud_records_synced", refreshSyncedProgress);
     window.addEventListener("cloud_category_galleries_synced", mergeCategoryGalleries);
     window.addEventListener("cloud_user_categories_synced", mergeSyncedUserCategories);
     window.addEventListener("cloud_categories_synced", removeDeletedCategories);
     window.addEventListener("cloud_poses_synced", removeDeletedPoses);
+    window.addEventListener("posing_background_autotag_status", handleBackgroundAutoTagStatus);
     return () => {
       isMountedRef.current = false;
+      autoTagAbortRef.current?.abort();
+      autoTagAbortRef.current = null;
+      if (autoTagNoticeTimerRef.current !== null) {
+        window.clearTimeout(autoTagNoticeTimerRef.current);
+        autoTagNoticeTimerRef.current = null;
+      }
       if (wakeTimer !== null) {
         window.clearTimeout(wakeTimer);
         wakeTimer = null;
@@ -826,6 +849,7 @@ function MainApp() {
       window.removeEventListener("cloud_user_categories_synced", mergeSyncedUserCategories);
       window.removeEventListener("cloud_categories_synced", removeDeletedCategories);
       window.removeEventListener("cloud_poses_synced", removeDeletedPoses);
+      window.removeEventListener("posing_background_autotag_status", handleBackgroundAutoTagStatus);
     };
   }, []);
 
@@ -1579,7 +1603,154 @@ function MainApp() {
     setBatchSelectedKeys(new Set());
     setBatchTagsToAdd([]);
     setBatchTagNotice(null);
-  }, [galleryKey]);
+    autoTagAbortRef.current?.abort();
+    autoTagAbortRef.current = null;
+    setIsAutoTaggingCategory(false);
+    setAutoTagProgress(null);
+    setAutoTagNotice(null);
+  }, [galleryKey, isCategoryDetailOpen]);
+
+  const untaggedGalleryItems = useMemo(
+    () => allGalleryViewerItems.filter((item) => !item.tags || item.tags.length === 0),
+    [allGalleryViewerItems],
+  );
+
+  const handleAutoTagCategory = useCallback(async () => {
+    if (isAutoTaggingCategory || !isOnline || untaggedGalleryItems.length === 0) return;
+
+    autoTagAbortRef.current?.abort();
+    const controller = new AbortController();
+    autoTagAbortRef.current = controller;
+
+    if (autoTagNoticeTimerRef.current !== null) {
+      window.clearTimeout(autoTagNoticeTimerRef.current);
+      autoTagNoticeTimerRef.current = null;
+    }
+
+    const targetItems = [...untaggedGalleryItems];
+    setIsAutoTaggingCategory(true);
+    setAutoTagNotice(null);
+    setAutoTagProgress({
+      done: 0,
+      total: targetItems.length,
+      tagged: 0,
+      failed: 0,
+      rateLimited: false,
+    });
+
+    let updateCloudPhotoMetadataFn:
+      | ((cloudId: string, patch: { tags?: string[]; cuePrompt?: string; note?: string }) => Promise<boolean>)
+      | null = null;
+
+    const getCloudUpdater = async () => {
+      if (!updateCloudPhotoMetadataFn) {
+        updateCloudPhotoMetadataFn = (await import("./utils/cloudSync")).updateCloudPhotoMetadata;
+      }
+      return updateCloudPhotoMetadataFn;
+    };
+
+    try {
+      const summary = await runAutoTagQueue(targetItems, {
+        categoryLabel: currentCategory?.label,
+        signal: controller.signal,
+        getSource: (item) =>
+          item.localPhoto ? item.localPhoto.thumbBlob || item.localPhoto.blob : item.url || null,
+        onTagged: async (item, result) => {
+          if (item.localPhoto?.id) {
+            const nextCuePrompt = item.cuePrompt || item.localPhoto.cuePrompt || result.cuePrompt;
+            const updated = await updateLocalPhotoMetadata(item.localPhoto.id, {
+              tags: result.tags,
+              cuePrompt: nextCuePrompt,
+            });
+            if (updated) {
+              setFlatGalleryPhotos((prev) =>
+                prev.map((photo) =>
+                  photo.id === updated.id
+                    ? { ...photo, tags: updated.tags, cuePrompt: updated.cuePrompt }
+                    : photo,
+                ),
+              );
+            }
+            const targetCloudId = updated?.cloudId || item.cloudId;
+            if (targetCloudId) {
+              const updater = await getCloudUpdater();
+              const ok = await updater(targetCloudId, {
+                tags: updated?.tags ?? result.tags,
+                cuePrompt: updated?.cuePrompt ?? nextCuePrompt,
+              });
+              if (ok) {
+                setCloudPhotoMetadataMap((prev) => ({
+                  ...prev,
+                  [targetCloudId]: {
+                    tags: normalizePoseTags(updated?.tags ?? result.tags),
+                    cuePrompt: normalizeCuePrompt(updated?.cuePrompt ?? nextCuePrompt),
+                  },
+                }));
+              }
+            }
+            return;
+          }
+
+          if (item.cloudId) {
+            const nextCuePrompt = item.cuePrompt || result.cuePrompt;
+            const updater = await getCloudUpdater();
+            const ok = await updater(item.cloudId, {
+              tags: result.tags,
+              cuePrompt: nextCuePrompt,
+            });
+            if (!ok) {
+              throw new Error("cloud_metadata_update_failed");
+            }
+            setCloudPhotoMetadataMap((prev) => ({
+              ...prev,
+              [item.cloudId!]: {
+                tags: normalizePoseTags(result.tags),
+                cuePrompt: normalizeCuePrompt(nextCuePrompt),
+              },
+            }));
+          }
+        },
+        onProgress: (progress) => {
+          if (isMountedRef.current && autoTagAbortRef.current === controller) {
+            setAutoTagProgress(progress);
+          }
+        },
+      });
+
+      if (!isMountedRef.current || autoTagAbortRef.current !== controller) return;
+      if (summary.rateLimited) {
+        setAutoTagNotice({
+          text: `AI tạm dừng do chạm giới hạn quota hoặc mất mạng (đã gắn tag ${summary.tagged} ảnh).`,
+          isWarning: true,
+        });
+      } else if (summary.aborted) {
+        setAutoTagNotice({
+          text: `Đã dừng quét AI (đã gắn tag ${summary.tagged} ảnh).`,
+        });
+      } else if (summary.tagged > 0) {
+        setAutoTagNotice({
+          text: `✓ AI đã gắn tag cho ${summary.tagged}/${summary.total} ảnh.`,
+        });
+      } else if (summary.failed > 0) {
+        setAutoTagNotice({
+          text: `Không thể tự gắn tag cho ${summary.failed} ảnh lúc này.`,
+          isWarning: true,
+        });
+      }
+
+      autoTagNoticeTimerRef.current = window.setTimeout(() => {
+        if (isMountedRef.current) setAutoTagNotice(null);
+      }, 5000);
+    } finally {
+      if (autoTagAbortRef.current === controller) {
+        autoTagAbortRef.current = null;
+        if (isMountedRef.current) {
+          setIsAutoTaggingCategory(false);
+          setAutoTagProgress(null);
+        }
+      }
+    }
+  }, [isAutoTaggingCategory, isOnline, untaggedGalleryItems, currentCategory?.label, setFlatGalleryPhotos]);
 
   const handleToggleBatchTagMode = useCallback(() => {
     setIsBatchTagMode((prev) => {
@@ -2368,6 +2539,27 @@ function MainApp() {
                 </button>
               )}
 
+              {untaggedGalleryItems.length > 0 && (
+                <button
+                  type="button"
+                  disabled={!isOnline || isAutoTaggingCategory}
+                  onClick={() => void handleAutoTagCategory()}
+                  title={
+                    !isOnline
+                      ? "Cần kết nối mạng để AI tự gắn tag"
+                      : "AI tự động phân tích & gắn Smart Tag cho toàn bộ ảnh chưa có tag trong danh mục"
+                  }
+                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2.5 text-xs font-bold text-violet-700 transition-colors hover:bg-violet-100 disabled:opacity-60 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-200"
+                >
+                  <Sparkles className={`h-3.5 w-3.5 ${isAutoTaggingCategory ? "animate-spin" : ""}`} />
+                  <span>
+                    {isAutoTaggingCategory && autoTagProgress
+                      ? `Đang quét ${autoTagProgress.done}/${autoTagProgress.total}...`
+                      : `AI gắn tag (${untaggedGalleryItems.length})`}
+                  </span>
+                </button>
+              )}
+
               {currentCategoryIsPublic && (
                 <button
                   type="button"
@@ -2381,6 +2573,70 @@ function MainApp() {
                 </button>
               )}
             </div>
+
+            {isAutoTaggingCategory && autoTagProgress && (
+              <div
+                role="status"
+                className="rounded-2xl border border-violet-200 bg-violet-50/90 px-3 py-2 text-xs font-semibold text-violet-800 dark:border-violet-800/70 dark:bg-violet-950/50 dark:text-violet-200"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-violet-600 dark:text-violet-400" />
+                    <span className="truncate">
+                      AI đang quét {autoTagProgress.done}/{autoTagProgress.total} ảnh...
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => autoTagAbortRef.current?.abort()}
+                    className="shrink-0 rounded-lg border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-bold text-rose-600 hover:bg-rose-50 dark:border-rose-800 dark:bg-zinc-900 dark:text-rose-300"
+                  >
+                    Dừng
+                  </button>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-violet-200/80 dark:bg-violet-900/60">
+                  <div
+                    className="h-full rounded-full bg-violet-600 transition-all duration-200 dark:bg-violet-400"
+                    style={{
+                      width: `${Math.round((autoTagProgress.done / Math.max(1, autoTagProgress.total)) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {!isAutoTaggingCategory && autoTagNotice && (
+              <div
+                role="status"
+                className={`flex items-center justify-between gap-2 rounded-2xl border px-3 py-2 text-xs font-semibold ${
+                  autoTagNotice.isWarning
+                    ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-200"
+                    : "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-200"
+                }`}
+              >
+                <span>{autoTagNotice.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setAutoTagNotice(null)}
+                  aria-label="Đóng thông báo AI gắn tag"
+                  className="rounded-full p-0.5 hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {!activePoseModal && backgroundAutoTagToast && (
+              <div
+                role="status"
+                className="flex items-center gap-2 rounded-2xl border border-violet-200 bg-violet-50/90 px-3 py-2 text-xs font-semibold text-violet-800 dark:border-violet-800/70 dark:bg-violet-950/50 dark:text-violet-200"
+              >
+                <Sparkles className="h-3.5 w-3.5 shrink-0 animate-pulse text-violet-600 dark:text-violet-400" />
+                <span>
+                  AI đang tự gắn tag ảnh mới ({Math.min(backgroundAutoTagToast.done + 1, backgroundAutoTagToast.total)}/{backgroundAutoTagToast.total})...
+                </span>
+              </div>
+            )}
 
             {/* Collapsible InspirationBar drawer */}
             {showInspirationDrawer && (
