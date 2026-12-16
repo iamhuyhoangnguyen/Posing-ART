@@ -11,8 +11,8 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
-        // Apply deployed service worker updates automatically without waiting for a prompt.
-        registerType: 'autoUpdate',
+        // Prompt user with a non-intrusive toast when a new service worker is ready.
+        registerType: 'prompt',
         includeAssets: ['icon.svg'],
         manifest: {
           name: 'POSING — Sổ Tay Tạo Dáng',
@@ -34,8 +34,6 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-          skipWaiting: true,
-          clientsClaim: true,
           // API URLs must never fall through to the precached SPA shell on navigation.
           navigateFallbackDenylist: [/^\/api(?:\/|$)/],
           runtimeCaching: [

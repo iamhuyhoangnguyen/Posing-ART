@@ -33,6 +33,7 @@ interface HeaderProps {
   onResetSession: () => void;
   themePreference: "light" | "dark";
   onCycleTheme: () => void;
+  isWakingServer?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -53,6 +54,7 @@ export const Header: React.FC<HeaderProps> = ({
   onResetSession,
   themePreference,
   onCycleTheme,
+  isWakingServer = false,
 }) => {
   const percent = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
   const [isOnline, setIsOnline] = useState(
@@ -127,8 +129,17 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
               )}
             </div>
-            <div className="mt-0.5 flex items-center gap-1.5">
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
               <span className="text-[10px] font-bold tracking-wide text-amber-700 dark:text-amber-400">V{APP_VERSION}</span>
+              {isWakingServer && (
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-200/80 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-300"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500 animate-pulse" />
+                  Đang đánh thức server...
+                </span>
+              )}
               {subtitle && (
                 <p className="hidden sm:block text-xs text-zinc-500 dark:text-zinc-400 font-medium">
                   {subtitle}

@@ -1,7 +1,6 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
-import { PwaUpdatePrompt } from './components/PwaUpdatePrompt';
 import { PublicSharePage } from './components/PublicSharePage';
 import './index.css';
 
@@ -21,6 +20,6 @@ const shareMatch = window.location.pathname.match(/^\/share\/([A-Za-z0-9_-]{32,1
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {shareMatch ? <PublicSharePage shareToken={shareMatch[1]} /> : <><App /><PwaUpdatePrompt /></>}
+    {shareMatch ? <PublicSharePage shareToken={shareMatch[1]} /> : <App />}
   </StrictMode>,
 );

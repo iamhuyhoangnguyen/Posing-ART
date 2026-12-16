@@ -46,6 +46,7 @@ import { Header } from "./components/Header";
 import { CategoryImageCard } from "./components/CategoryImageCard";
 import { GalleryImageCard } from "./components/GalleryImageCard";
 import { OfflineImage } from "./components/OfflineImage";
+import { PwaUpdateBanner } from "./components/PwaUpdateBanner";
 const PoseModal = lazy(() => import("./components/PoseModal").then((module) => ({ default: module.PoseModal })));
 const AIPoseAdvisorModal = lazy(() => import("./components/AIPoseAdvisorModal").then((module) => ({ default: module.AIPoseAdvisorModal })));
 const BackupModal = lazy(() => import("./components/BackupModal").then((module) => ({ default: module.BackupModal })));
@@ -94,6 +95,7 @@ import { getCurrentUser } from "./utils/userAuth";
 import { QRCodeSVG } from "qrcode.react";
 import { GalleryLightbox, type GalleryViewerItem } from "./components/GalleryLightbox";
 import { ALL_POSE_TAGS, matchesSelectedTags, normalizeCuePrompt, normalizePoseTags } from "./utils/poseTags";
+import { collectPinnedCategoriesOfflineTargets, mergeBatchTags } from "./utils/batchHelpers";
 import {
   makeCategoryPriorityKey,
   readPinnedCategories,
@@ -275,6 +277,7 @@ function MainApp() {
     return isUsableCoverUrl(saved) ? saved : "";
   });
   const [isInitialCloudSyncing, setIsInitialCloudSyncing] = useState(true);
+  const [isWakingServer, setIsWakingServer] = useState(false);
 
   // Category data with localStorage persistence (Filter out male category)
   const [kyyeuData, setKyyeuData] = useState<CategoryItem[]>(() => {
@@ -368,6 +371,21 @@ function MainApp() {
   const [cloudPhotoMetadataMap, setCloudPhotoMetadataMap] = useState<
     Record<string, { tags: string[]; cuePrompt: string }>
   >({});
+  const [isDownloadingPinnedOffline, setIsDownloadingPinnedOffline] = useState(false);
+  const [pinnedOfflineProgress, setPinnedOfflineProgress] = useState<{ done: number; total: number } | null>(null);
+  const [pinnedOfflineResult, setPinnedOfflineResult] = useState<{
+    downloaded: number;
+    failed: number;
+    aborted: boolean;
+  } | null>(null);
+  const [isBatchTagMode, setIsBatchTagMode] = useState(false);
+  const [batchSelectedKeys, setBatchSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [batchTagsToAdd, setBatchTagsToAdd] = useState<string[]>([]);
+  const [isApplyingBatchTags, setIsApplyingBatchTags] = useState(false);
+  const [batchTagNotice, setBatchTagNotice] = useState<{ text: string; isWarning?: boolean } | null>(null);
+  const [coverToast, setCoverToast] = useState<{ text: string; isError?: boolean } | null>(null);
+  const coverToastTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
   const pendingLightboxPhotoKeyRef = useRef<string | null>(null);
   const backStackHandlerRef = useRef<() => void>(() => {});
   const deepLinkHandled = useRef(false);
@@ -696,7 +714,16 @@ function MainApp() {
   };
 
   useEffect(() => {
-    refreshPhotoCounts();
+    isMountedRef.current = true;
+    void refreshPhotoCounts();
+
+    let wakeTimer: number | null = null;
+    if (typeof navigator !== "undefined" && navigator.onLine) {
+      wakeTimer = window.setTimeout(() => {
+        if (isMountedRef.current) setIsWakingServer(true);
+      }, 2500);
+    }
+
     // Auto-sync with Cloud Drive:
     // Ensures any device that opens the app gets all photos uploaded by collaborators!
     lastSyncAttemptRef.current = Date.now();
@@ -707,12 +734,19 @@ function MainApp() {
         lastCloudUpdatedAtRef.current = Math.max(lastCloudUpdatedAtRef.current, status.updatedAt);
       }
     }).then(() => {
-      refreshPhotoCounts();
+      void refreshPhotoCounts();
     }).catch((error) => {
       console.warn("Initial cloud sync failed:", error);
     });
     void Promise.allSettled([initialCloudSync, performFullSync()]).finally(() => {
-      setIsInitialCloudSyncing(false);
+      if (wakeTimer !== null) {
+        window.clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+      if (isMountedRef.current) {
+        setIsWakingServer(false);
+        setIsInitialCloudSyncing(false);
+      }
     });
 
     const refreshSyncedProgress = () => {
@@ -778,6 +812,15 @@ function MainApp() {
     window.addEventListener("cloud_categories_synced", removeDeletedCategories);
     window.addEventListener("cloud_poses_synced", removeDeletedPoses);
     return () => {
+      isMountedRef.current = false;
+      if (wakeTimer !== null) {
+        window.clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+      if (coverToastTimerRef.current !== null) {
+        window.clearTimeout(coverToastTimerRef.current);
+        coverToastTimerRef.current = null;
+      }
       window.removeEventListener("cloud_records_synced", refreshSyncedProgress);
       window.removeEventListener("cloud_category_galleries_synced", mergeCategoryGalleries);
       window.removeEventListener("cloud_user_categories_synced", mergeSyncedUserCategories);
@@ -883,6 +926,81 @@ function MainApp() {
       .slice(0, 8);
     return items;
   }, [kyyeuData, canhanData, pinnedCategoryKeys, pinnedCategoryKeySet, recentCategoryMap]);
+
+  const pinnedOfflineTargets = useMemo(
+    () => collectPinnedCategoriesOfflineTargets(pinnedCategoryKeys, kyyeuData, canhanData),
+    [pinnedCategoryKeys, kyyeuData, canhanData],
+  );
+
+  useEffect(() => {
+    setPinnedOfflineResult(null);
+  }, [pinnedOfflineTargets]);
+
+  const handleDownloadPinnedOffline = async () => {
+    if (isOffline || isDownloadingPinnedOffline || pinnedOfflineTargets.length === 0) return;
+    const totalImages = pinnedOfflineTargets.reduce((sum, target) => sum + target.photoIds.length, 0);
+    setIsDownloadingPinnedOffline(true);
+    setPinnedOfflineResult(null);
+    setPinnedOfflineProgress({ done: 0, total: totalImages });
+    let completedBefore = 0;
+    let totalDownloaded = 0;
+    let totalFailed = 0;
+    let abortedOffline = false;
+    try {
+      const { downloadCategoryForOffline } = await import("./utils/cloudSync");
+      for (const target of pinnedOfflineTargets) {
+        if (!isMountedRef.current || (typeof navigator !== "undefined" && !navigator.onLine)) {
+          abortedOffline = true;
+          break;
+        }
+        const result = await downloadCategoryForOffline(target.poseKey, target.photoIds, (done, catTotal) => {
+          if (!isMountedRef.current) return;
+          const catSize = target.photoIds.length;
+          const catDone = catTotal > 0 ? Math.max(0, catSize - catTotal) + done : catSize;
+          setPinnedOfflineProgress({
+            done: Math.min(totalImages, completedBefore + catDone),
+            total: totalImages,
+          });
+        });
+        totalDownloaded += result.downloaded;
+        totalFailed += result.failed;
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          abortedOffline = true;
+        }
+        completedBefore += target.photoIds.length;
+        if (isMountedRef.current) {
+          setPinnedOfflineProgress({
+            done: Math.min(totalImages, completedBefore),
+            total: totalImages,
+          });
+        }
+        if (abortedOffline) break;
+      }
+      await refreshPhotoCounts();
+      if (isMountedRef.current) {
+        setPinnedOfflineResult({
+          downloaded: totalDownloaded,
+          failed: totalFailed,
+          aborted: abortedOffline,
+        });
+      }
+    } catch (error) {
+      console.warn("Pinned batch offline download failed:", error);
+      await refreshPhotoCounts();
+      if (isMountedRef.current) {
+        setPinnedOfflineResult({
+          downloaded: totalDownloaded,
+          failed: Math.max(1, totalFailed),
+          aborted: abortedOffline,
+        });
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsDownloadingPinnedOffline(false);
+        setPinnedOfflineProgress(null);
+      }
+    }
+  };
 
   const toggleGridCols = () => {
     setGridCols((prev) => {
@@ -1356,6 +1474,13 @@ function MainApp() {
       if (!isDeletingCategory) setCategoryDeleteCandidate(null);
       return;
     }
+    if (isBatchTagMode) {
+      setIsBatchTagMode(false);
+      setBatchSelectedKeys(new Set());
+      setBatchTagsToAdd([]);
+      setBatchTagNotice(null);
+      return;
+    }
     if (isCategoryDetailOpen) {
       setIsCategoryDetailOpen(false);
       setSearchQuery("");
@@ -1450,7 +1575,110 @@ function MainApp() {
     setShowInspirationDrawer(false);
     setGalleryFilter("all");
     setSelectedTags([]);
+    setIsBatchTagMode(false);
+    setBatchSelectedKeys(new Set());
+    setBatchTagsToAdd([]);
+    setBatchTagNotice(null);
   }, [galleryKey]);
+
+  const handleToggleBatchTagMode = useCallback(() => {
+    setIsBatchTagMode((prev) => {
+      if (prev) {
+        setBatchSelectedKeys(new Set());
+        setBatchTagsToAdd([]);
+        setBatchTagNotice(null);
+      } else {
+        setBatchTagNotice(null);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleToggleBatchSelect = useCallback((itemKey: string) => {
+    setBatchSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemKey)) next.delete(itemKey);
+      else next.add(itemKey);
+      return next;
+    });
+    setBatchTagNotice(null);
+  }, []);
+
+  const handleApplyBatchTags = useCallback(async () => {
+    if (isApplyingBatchTags || batchSelectedKeys.size === 0 || batchTagsToAdd.length === 0) return;
+    const selectedItems = allGalleryViewerItems.filter((item) => batchSelectedKeys.has(item.key));
+    if (selectedItems.length === 0) return;
+    setIsApplyingBatchTags(true);
+    setBatchTagNotice(null);
+    try {
+      let updatedCount = 0;
+      let cloudFailedCount = 0;
+      const failedKeys = new Set<string>();
+      const localPatches = new Map<number, string[]>();
+      const cloudPatches: Record<string, { tags: string[]; cuePrompt: string }> = {};
+      let updateCloudPhotoMetadataFn:
+        | ((cloudId: string, patch: { tags?: string[]; cuePrompt?: string; note?: string }) => Promise<boolean>)
+        | null = null;
+
+      if (selectedItems.some((item) => Boolean(item.cloudId))) {
+        const mod = await import("./utils/cloudSync");
+        updateCloudPhotoMetadataFn = mod.updateCloudPhotoMetadata;
+      }
+
+      for (const item of selectedItems) {
+        const mergedTags = mergeBatchTags(item.tags ?? item.localPhoto?.tags, batchTagsToAdd);
+        let localUpdated = false;
+        let cloudUpdated = false;
+        if (item.localPhoto?.id) {
+          const updated = await updateLocalPhotoMetadata(item.localPhoto.id, { tags: mergedTags });
+          if (updated) {
+            localPatches.set(updated.id, updated.tags || mergedTags);
+            localUpdated = true;
+          }
+        }
+        if (item.cloudId) {
+          const ok = updateCloudPhotoMetadataFn
+            ? await updateCloudPhotoMetadataFn(item.cloudId, { tags: mergedTags })
+            : false;
+          if (ok === true) {
+            cloudPatches[item.cloudId] = {
+              tags: mergedTags,
+              cuePrompt: normalizeCuePrompt(item.cuePrompt ?? item.localPhoto?.cuePrompt),
+            };
+            cloudUpdated = true;
+          } else {
+            cloudFailedCount += 1;
+            failedKeys.add(item.key);
+          }
+        }
+        if (localUpdated || cloudUpdated) {
+          updatedCount += 1;
+        }
+      }
+
+      if (localPatches.size > 0) {
+        setFlatGalleryPhotos((prev) =>
+          prev.map((photo) =>
+            localPatches.has(photo.id) ? { ...photo, tags: localPatches.get(photo.id)! } : photo,
+          ),
+        );
+      }
+      if (Object.keys(cloudPatches).length > 0) {
+        setCloudPhotoMetadataMap((prev) => ({ ...prev, ...cloudPatches }));
+      }
+      setBatchSelectedKeys(failedKeys);
+      setBatchTagNotice(
+        cloudFailedCount > 0
+          ? {
+              text: `Đã gắn tag cho ${updatedCount} ảnh (${cloudFailedCount} ảnh cloud chưa lưu được)`,
+              isWarning: true,
+            }
+          : { text: `Đã gắn tag cho ${updatedCount} ảnh` },
+      );
+    } finally {
+      setIsApplyingBatchTags(false);
+    }
+  }, [allGalleryViewerItems, batchSelectedKeys, batchTagsToAdd, isApplyingBatchTags, setFlatGalleryPhotos]);
   useEffect(() => {
     if (safeLightboxIndex === null) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1732,6 +1960,83 @@ function MainApp() {
     setActiveEditCover(null);
   };
 
+  const showCoverToast = (text: string, isError = false) => {
+    setCoverToast({ text, isError });
+    if (coverToastTimerRef.current !== null) {
+      window.clearTimeout(coverToastTimerRef.current);
+    }
+    coverToastTimerRef.current = window.setTimeout(() => {
+      coverToastTimerRef.current = null;
+      if (isMountedRef.current) setCoverToast(null);
+    }, 2600);
+  };
+
+  const handleSetCurrentCategoryCover = async (imageUrl: string) => {
+    if (!currentCategory || (currentSection !== "kyyeu" && currentSection !== "canhan") || !imageUrl) return;
+    let persistentImageUrl = imageUrl.trim();
+    if (!persistentImageUrl) return;
+
+    if (persistentImageUrl.startsWith("blob:")) {
+      const matchedEntry = galleryPhotoUrls.find((entry) => entry.url === persistentImageUrl);
+      const matchedItem = allGalleryViewerItems.find((item) => item.url === persistentImageUrl);
+      const cloudId = matchedEntry?.photo.cloudId || matchedItem?.cloudId;
+      const imageVersion = matchedEntry?.photo.imageVersion ?? matchedItem?.localPhoto?.imageVersion;
+      if (cloudId) {
+        persistentImageUrl = serverUrl(
+          `/api/cloud/photo/${encodeURIComponent(cloudId)}/image${imageVersion ? `?v=${imageVersion}` : ""}`,
+        );
+      } else {
+        try {
+          const response = await fetch(persistentImageUrl);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const rawBlob = await response.blob();
+          const [{ createThumbnailBlob }, { blobToDataUrl }] = await Promise.all([
+            import("./utils/imageProcessing"),
+            import("./utils/cloudSync"),
+          ]);
+          const compressedBlob = (await createThumbnailBlob(rawBlob, 480, 0.78)) || rawBlob;
+          const dataUrl = await blobToDataUrl(compressedBlob);
+          if (!dataUrl || dataUrl.startsWith("blob:")) {
+            throw new Error("Invalid data URL");
+          }
+          persistentImageUrl = dataUrl;
+        } catch (error) {
+          console.error("Không thể chuyển đổi ảnh tạm làm ảnh bìa:", error);
+          showCoverToast("Không thể lưu ảnh bìa từ ảnh tạm, vui lòng thử lại", true);
+          return;
+        }
+      }
+    }
+
+    if (persistentImageUrl.startsWith("blob:")) {
+      showCoverToast("Không thể lưu ảnh bìa từ liên kết tạm", true);
+      return;
+    }
+
+    const sectionKey = currentSection;
+    const targetCategoryId = currentCategory.id;
+    const sourceCategories = sectionKey === "kyyeu" ? kyyeuData : canhanData;
+    const nextCategories = sourceCategories.map((cat) =>
+      cat.id === targetCategoryId ? { ...cat, coverImage: persistentImageUrl } : cat,
+    );
+    if (sectionKey === "kyyeu") {
+      setKyyeuData(nextCategories);
+      safeSetLocalStorage("kyyeu-data-v1", JSON.stringify(nextCategories));
+    } else {
+      setCanhanData(nextCategories);
+      safeSetLocalStorage("canhan-data-v1", JSON.stringify(nextCategories));
+    }
+    if (getCurrentUser()?.token) {
+      await syncCoverImage({
+        kind: "category",
+        sectionKey,
+        targetId: targetCategoryId,
+        imageUrl: persistentImageUrl,
+      });
+    }
+    showCoverToast("Đã đặt làm ảnh bìa danh mục");
+  };
+
   const requestCategoryDeletion = async (section: "kyyeu" | "canhan", category: CategoryItem, categoryIndex: number) => {
     if (!isAdminSessionVerified) return;
     const galleryKey = categoryGalleryKey(section, category.id);
@@ -1848,6 +2153,7 @@ function MainApp() {
         onResetSession={handleResetSession}
         themePreference={themePreference}
         onCycleTheme={handleCycleTheme}
+        isWakingServer={isWakingServer}
       />
 
       {isOffline && (
@@ -2043,6 +2349,22 @@ function MainApp() {
                 >
                   <Dices className="h-3.5 w-3.5" />
                   <span>Quay ảnh</span>
+                </button>
+              )}
+
+              {allGalleryViewerItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleToggleBatchTagMode}
+                  aria-pressed={isBatchTagMode}
+                  className={`inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors ${
+                    isBatchTagMode
+                      ? "border-amber-500 bg-amber-500 text-zinc-950 shadow-2xs"
+                      : "border-zinc-200 bg-white text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  }`}
+                >
+                  <Tag className="h-3.5 w-3.5" />
+                  <span>Gắn tag nhanh</span>
                 </button>
               )}
 
@@ -2311,12 +2633,49 @@ function MainApp() {
 
             {quickAccessCategories.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between px-1">
+                <div className="flex items-center justify-between gap-2 px-1">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
                     <Pin className="w-3 h-3 text-amber-500" />
                     Truy cập nhanh (Ghim &amp; Gần đây)
                   </span>
+                  {pinnedOfflineTargets.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={isOffline || isDownloadingPinnedOffline}
+                      onClick={() => void handleDownloadPinnedOffline()}
+                      title={
+                        isOffline
+                          ? "Cần kết nối mạng để tải ảnh offline"
+                          : "Tải offline toàn bộ ảnh của các chủ đề đã ghim"
+                      }
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-60 ${
+                        pinnedOfflineResult && !pinnedOfflineResult.aborted && pinnedOfflineResult.failed === 0
+                          ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
+                          : pinnedOfflineResult && (pinnedOfflineResult.aborted || pinnedOfflineResult.failed > 0)
+                          ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200"
+                          : "border-zinc-200 bg-white text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                      }`}
+                    >
+                      <Download className="h-3 w-3" />
+                      <span>
+                        {isDownloadingPinnedOffline && pinnedOfflineProgress
+                          ? `Đang tải ${pinnedOfflineProgress.done}/${pinnedOfflineProgress.total} ảnh...`
+                          : pinnedOfflineResult && !pinnedOfflineResult.aborted && pinnedOfflineResult.failed === 0
+                          ? "✓ Đã tải xong offline"
+                          : pinnedOfflineResult && (pinnedOfflineResult.aborted || pinnedOfflineResult.failed > 0)
+                          ? `Thử lại (${pinnedOfflineTargets.length} đã ghim)`
+                          : `Tải offline (${pinnedOfflineTargets.length} đã ghim)`}
+                      </span>
+                    </button>
+                  )}
                 </div>
+                {pinnedOfflineResult && (pinnedOfflineResult.aborted || pinnedOfflineResult.failed > 0) && (
+                  <p role="status" className="px-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    {pinnedOfflineResult.failed > 0
+                      ? `Đã tải ${pinnedOfflineResult.downloaded} ảnh, ${pinnedOfflineResult.failed} ảnh lỗi — thử lại khi mạng ổn định`
+                      : `Đã tải ${pinnedOfflineResult.downloaded} ảnh trước khi mất mạng — thử lại khi mạng ổn định`}
+                  </p>
+                )}
                 <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
                   {quickAccessCategories.map(({ section, category, originalIdx, key, isPinned }) => (
                     <button
@@ -2388,7 +2747,7 @@ function MainApp() {
                 />
 
                 <div className="absolute top-4 right-4 bg-black/40 backdrop-blur-md text-white text-xs font-bold px-3 py-1 rounded-full border border-white/20">
-                  {stats.kyyeuTotal === 0 && isInitialCloudSyncing ? "Đang tải..." : `${stats.kyyeuTotal} ảnh`}
+                  {stats.kyyeuTotal === 0 && isInitialCloudSyncing && !isOffline ? "Đang tải..." : `${stats.kyyeuTotal} ảnh`}
                 </div>
 
                 <div className="absolute bottom-0 left-0 right-0 p-5 text-white flex items-end justify-between">
@@ -2452,7 +2811,7 @@ function MainApp() {
                 />
 
                 <div className="absolute top-4 right-4 bg-black/40 backdrop-blur-md text-white text-xs font-bold px-3 py-1 rounded-full border border-white/20">
-                  {stats.canhanTotal === 0 && isInitialCloudSyncing ? "Đang tải..." : `${stats.canhanTotal} ảnh`}
+                  {stats.canhanTotal === 0 && isInitialCloudSyncing && !isOffline ? "Đang tải..." : `${stats.canhanTotal} ảnh`}
                 </div>
 
                 <div className="absolute bottom-0 left-0 right-0 p-5 text-white flex items-end justify-between">
@@ -2801,6 +3160,9 @@ function MainApp() {
                     isCaptured={capturedKeys.has(item.stableKey)}
                     onToggleShotlist={() => handleToggleShotlist(item.stableKey)}
                     onToggleCaptured={() => handleToggleCaptured(item.stableKey)}
+                    selectionMode={isBatchTagMode}
+                    isSelected={batchSelectedKeys.has(item.key)}
+                    onToggleSelect={() => handleToggleBatchSelect(item.key)}
                   />
                 ))}
               </div>
@@ -2908,6 +3270,126 @@ function MainApp() {
         </button>
       </div>
 
+      {/* Batch Smart Tag fixed bottom panel (M3) */}
+      {isCategoryDetailOpen &&
+        isBatchTagMode &&
+        (currentSection === "kyyeu" || currentSection === "canhan") && (
+          <div className="fixed inset-x-3 bottom-3 z-40 mx-auto max-w-xl rounded-2xl border border-amber-400/60 bg-white/95 p-3 shadow-2xl backdrop-blur-xl dark:border-amber-600/60 dark:bg-zinc-900/95 space-y-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-extrabold text-zinc-900 dark:text-zinc-100">
+                Đã chọn {batchSelectedKeys.size} ảnh
+              </span>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (
+                      galleryViewerItems.length > 0 &&
+                      galleryViewerItems.every((item) => batchSelectedKeys.has(item.key))
+                    ) {
+                      setBatchSelectedKeys(new Set());
+                    } else {
+                      setBatchSelectedKeys(new Set(galleryViewerItems.map((item) => item.key)));
+                    }
+                    setBatchTagNotice(null);
+                  }}
+                  className="rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1 text-[11px] font-bold text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                >
+                  {galleryViewerItems.length > 0 &&
+                  galleryViewerItems.every((item) => batchSelectedKeys.has(item.key))
+                    ? "Bỏ chọn"
+                    : "Chọn hết"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleBatchTagMode}
+                  className="rounded-xl bg-zinc-900 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                >
+                  Xong
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {ALL_POSE_TAGS.map((tag) => {
+                const active = batchTagsToAdd.includes(tag.id);
+                return (
+                  <button
+                    key={tag.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setBatchTagsToAdd((prev) =>
+                        prev.includes(tag.id)
+                          ? prev.filter((id) => id !== tag.id)
+                          : [...prev, tag.id],
+                      );
+                      setBatchTagNotice(null);
+                    }}
+                    className={`shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold transition-colors ${
+                      active
+                        ? "bg-amber-500 text-zinc-950 shadow-2xs"
+                        : "border border-zinc-200 bg-zinc-50 text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                    }`}
+                  >
+                    {tag.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              {batchTagNotice ? (
+                <span
+                  className={`text-xs font-bold ${
+                    batchTagNotice.isWarning
+                      ? "text-amber-600 dark:text-amber-400"
+                      : "text-emerald-600 dark:text-emerald-400"
+                  }`}
+                >
+                  {batchTagNotice.text}
+                </span>
+              ) : (
+                <span className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Chọn ảnh và tag để gắn hàng loạt (giữ nguyên tag cũ)
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={
+                  isApplyingBatchTags ||
+                  batchSelectedKeys.size === 0 ||
+                  batchTagsToAdd.length === 0
+                }
+                onClick={() => void handleApplyBatchTags()}
+                className="shrink-0 rounded-xl bg-amber-500 px-3.5 py-2 text-xs font-extrabold text-zinc-950 shadow-sm transition hover:bg-amber-400 disabled:opacity-50"
+              >
+                {isApplyingBatchTags
+                  ? "Đang gắn..."
+                  : `Áp dụng cho ${batchSelectedKeys.size} ảnh`}
+              </button>
+            </div>
+          </div>
+        )}
+
+      {/* Cover Toast (M4) */}
+      {coverToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed top-16 left-1/2 -translate-x-1/2 z-[90] rounded-full border px-4 py-2 text-xs font-bold text-white shadow-xl ${
+            coverToast.isError
+              ? "border-rose-300/80 bg-rose-600"
+              : "border-emerald-300/80 bg-emerald-600"
+          }`}
+        >
+          {coverToast.text}
+        </div>
+      )}
+
+      {/* PWA Auto-Update Banner (M1) */}
+      <PwaUpdateBanner />
+
       {/* Flat category gallery viewer (1-hand thumb zone, Pinch/Double-tap Zoom, Cue Card) */}
       {safeLightboxIndex !== null && galleryViewerItems[safeLightboxIndex] && (
         <GalleryLightbox
@@ -2927,6 +3409,7 @@ function MainApp() {
           onDeleteCurrent={() => void deleteGalleryViewerItem()}
           shotlistKeys={shotlistKeys}
           capturedKeys={capturedKeys}
+          onSetAsCover={currentCategory ? handleSetCurrentCategoryCover : undefined}
           onUpdateItemMetadata={handleUpdateGalleryItemMetadata}
         />
       )}
@@ -3053,7 +3536,7 @@ function MainApp() {
           }
           onPhotosUpdated={refreshCategoryGalleryPhotos}
           onSetAsCover={(photoUrl) => {
-            handleSaveCoverImage(photoUrl);
+            void handleSetCurrentCategoryCover(photoUrl);
           }}
         />
       )}

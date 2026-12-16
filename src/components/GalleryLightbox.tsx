@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Dices,
+  Image,
   Loader2,
   Maximize,
   Save,
@@ -23,6 +24,7 @@ import {
   POSE_TAG_GROUPS,
 } from "../utils/poseTags";
 import { blobToDataUrl } from "../utils/cloudSync";
+import { createThumbnailBlob } from "../utils/imageProcessing";
 import { serverUrl } from "../services/apiUrl";
 import { GhostCameraOverlay } from "./GhostCameraOverlay";
 
@@ -52,6 +54,7 @@ interface GalleryLightboxProps {
   onDeleteCurrent: () => void;
   shotlistKeys: Set<string>;
   capturedKeys: Set<string>;
+  onSetAsCover?: (imageUrl: string) => void | Promise<void>;
   onUpdateItemMetadata?: (
     item: GalleryViewerItem,
     patch: { tags: string[]; cuePrompt: string },
@@ -76,6 +79,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
   onDeleteCurrent,
   shotlistKeys,
   capturedKeys,
+  onSetAsCover,
   onUpdateItemMetadata,
 }) => {
   const currentItem = items[activeIndex];
@@ -91,6 +95,8 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
   } | null>(null);
   const [isGeneratingCue, setIsGeneratingCue] = useState(false);
   const [cueAiError, setCueAiError] = useState("");
+  const [isSettingCover, setIsSettingCover] = useState(false);
+  const [coverSaved, setCoverSaved] = useState(false);
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [fullUrlMap, setFullUrlMap] = useState<Record<string, string>>({});
@@ -147,6 +153,7 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
     setDraftCuePrompt(normalizeCuePrompt(itemCuePrompt));
     setMetadataNotice(null);
     setCueAiError("");
+    setCoverSaved(false);
   }, [currentItem?.key, itemTags, itemCuePrompt]);
 
   if (!currentItem) return null;
@@ -189,6 +196,32 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
       });
     } finally {
       setIsSavingMetadata(false);
+    }
+  };
+
+  const handleSetCurrentAsCover = async () => {
+    if (!onSetAsCover || !currentItem || isSettingCover) return;
+    setIsSettingCover(true);
+    try {
+      let coverUrl = currentItem.url;
+      if (currentItem.cloudId) {
+        const imageVersion = currentItem.localPhoto?.imageVersion;
+        coverUrl = serverUrl(
+          `/api/cloud/photo/${encodeURIComponent(currentItem.cloudId)}/image${imageVersion ? `?v=${imageVersion}` : ""}`,
+        );
+      } else if (currentItem.localPhoto) {
+        const compressedBlob =
+          (await createThumbnailBlob(currentItem.localPhoto.blob, 480, 0.78)) ||
+          currentItem.localPhoto.thumbBlob ||
+          currentItem.localPhoto.blob;
+        coverUrl = await blobToDataUrl(compressedBlob);
+      }
+      await onSetAsCover(coverUrl);
+      setCoverSaved(true);
+    } catch (error) {
+      console.error("Không thể đặt làm ảnh bìa:", error);
+    } finally {
+      setIsSettingCover(false);
     }
   };
 
@@ -684,6 +717,21 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
                 <span>
                   Tag / Chỉ mẫu{currentTags.length > 0 ? ` (${currentTags.length})` : ""}
                 </span>
+              </button>
+            )}
+            {onSetAsCover && (
+              <button
+                type="button"
+                disabled={isSettingCover}
+                onClick={() => void handleSetCurrentAsCover()}
+                className={`inline-flex min-h-9 items-center justify-center gap-1 rounded-xl border px-2.5 text-[11px] font-bold shadow-2xl backdrop-blur-md transition-colors disabled:opacity-60 ${
+                  coverSaved
+                    ? "border-emerald-400/70 bg-emerald-950/90 text-emerald-200"
+                    : "border-white/20 bg-zinc-950/95 text-white hover:bg-white/15"
+                }`}
+              >
+                <Image className="h-3.5 w-3.5" />
+                <span>{coverSaved ? "Đã đặt bìa ✓" : "Đặt làm bìa"}</span>
               </button>
             )}
             {currentItem.similarImageUrl && (
