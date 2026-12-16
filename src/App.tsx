@@ -2357,7 +2357,7 @@ function MainApp() {
       {/* Main Content Area */}
       <main className="flex-1 max-w-2xl w-full mx-auto p-4 sm:p-5 pb-24">
         {(currentSection === "kyyeu" || currentSection === "canhan") && isCategoryDetailOpen && currentCategory && (
-          <div className="mb-3 space-y-2">
+          <div className="mb-4 space-y-2.5">
             {/* Search input (accent-insensitive Vietnamese) */}
             <div className="relative">
               <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-400" />
@@ -2396,68 +2396,149 @@ function MainApp() {
               </div>
             )}
 
-            {/* Compact header strip with back, title & edit cover pencil button */}
-            <div className="flex min-w-0 items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white px-2.5 py-2 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsCategoryDetailOpen(false);
-                  setSearchQuery("");
-                }}
-                className="min-h-9 shrink-0 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-bold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-              >
-                ← {currentSection === "kyyeu" ? "Danh mục" : "Chủ đề"}
-              </button>
-              {currentCategory.coverImage && (
-                <img
-                  src={currentCategory.coverImage}
-                  alt=""
-                  className="h-9 w-9 shrink-0 rounded-xl object-cover border border-zinc-200 dark:border-zinc-700"
-                  loading="lazy"
-                  decoding="async"
-                />
-              )}
-              <div className="min-w-0 flex-1">
-                <h2 className="truncate text-sm sm:text-base font-black text-zinc-900 dark:text-zinc-100 leading-tight">
-                  {currentCategory.label}
-                </h2>
-                {currentCategory.description && (
-                  <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                    {currentCategory.description}
-                  </p>
+            {/* Compact header strip with back, title, offline download & edit cover button */}
+            <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-2xl border border-zinc-200/80 bg-white px-3 py-2.5 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex min-w-0 flex-1 basis-44 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCategoryDetailOpen(false);
+                    setSearchQuery("");
+                  }}
+                  className="min-h-9 shrink-0 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-bold text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                >
+                  ← {currentSection === "kyyeu" ? "Danh mục" : "Chủ đề"}
+                </button>
+                {currentCategory.coverImage && (
+                  <img
+                    src={currentCategory.coverImage}
+                    alt=""
+                    className="h-9 w-9 shrink-0 rounded-xl object-cover border border-zinc-200 dark:border-zinc-700"
+                    loading="lazy"
+                    decoding="async"
+                  />
                 )}
+                <div className="min-w-0 flex-1">
+                  <h2 className="truncate text-sm sm:text-base font-black text-zinc-900 dark:text-zinc-100 leading-tight">
+                    {currentCategory.label}
+                  </h2>
+                  {currentCategory.description && (
+                    <p className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+                      {currentCategory.description}
+                    </p>
+                  )}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveEditCover({
-                    type: "category",
-                    categoryId: currentCategory.id,
-                    title: `Ảnh Đại Diện: ${currentCategory.label}`,
-                    subtitle: "Chỉnh sửa ảnh đại diện cho toàn bộ danh mục này",
-                    currentImage: currentCategory.coverImage,
-                  });
-                }}
-                title="Chỉnh sửa ảnh đại diện danh mục"
-                aria-label="Đổi ảnh đại diện danh mục"
-                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 text-[11px] font-bold text-zinc-700 hover:border-amber-400 hover:text-amber-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-              >
-                <Pencil className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Đổi bìa</span>
-              </button>
+              <div className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
+                {currentCategoryCloudPhotoIds.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isOffline || isDownloadingCategoryOffline || isCurrentCategoryOfflineComplete}
+                    onClick={() => void handleDownloadCategoryForOffline()}
+                    title={
+                      isCurrentCategoryOfflineComplete
+                        ? "Danh mục đã lưu đủ ảnh offline trên thiết bị"
+                        : isOffline
+                        ? "Cần kết nối mạng để tải ảnh offline"
+                        : "Tải toàn bộ ảnh danh mục này vào máy để xem offline"
+                    }
+                    className={`inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-[11px] font-bold transition-colors disabled:opacity-70 ${
+                      isCurrentCategoryOfflineComplete
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                        : "border-zinc-200 bg-zinc-50 text-zinc-700 hover:border-amber-400 hover:text-amber-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                    }`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {isDownloadingCategoryOffline && offlineDownloadProgress
+                        ? `Đang tải ${offlineDownloadProgress.done}/${offlineDownloadProgress.total}...`
+                        : isCurrentCategoryOfflineComplete
+                        ? "✓ Đủ offline"
+                        : `Tải offline (${currentCategoryOfflineReadyCount}/${currentCategoryCloudPhotoIds.length})`}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveEditCover({
+                      type: "category",
+                      categoryId: currentCategory.id,
+                      title: `Ảnh Đại Diện: ${currentCategory.label}`,
+                      subtitle: "Chỉnh sửa ảnh đại diện cho toàn bộ danh mục này",
+                      currentImage: currentCategory.coverImage,
+                    });
+                  }}
+                  title="Chỉnh sửa ảnh đại diện danh mục"
+                  aria-label="Đổi ảnh đại diện danh mục"
+                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 px-2.5 text-[11px] font-bold text-zinc-700 hover:border-amber-400 hover:text-amber-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Đổi bìa</span>
+                </button>
+              </div>
             </div>
 
-            {/* Compact 1-row toolbar: Add photo, Inspiration toggle, AI, Offline Download, Random, QR */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+            {/* Clean wrapping toolbar: Add photo, AI Auto-Tag, Quick Tag, Random, Inspiration, QR */}
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={openCategoryGallery}
                 title="Thêm ảnh mới vào danh mục (chọn nhiều ảnh, kéo thả hoặc dán)"
-                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl bg-amber-500 px-2.5 text-xs font-extrabold text-zinc-950 shadow-2xs transition-colors hover:bg-amber-400 active:scale-95"
+                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl bg-amber-500 px-3 text-xs font-extrabold text-zinc-950 shadow-2xs transition-colors hover:bg-amber-400 active:scale-95"
               >
                 <Plus className="h-3.5 w-3.5" />
                 <span>Thêm ảnh</span>
               </button>
+
+              {untaggedGalleryItems.length > 0 && (
+                <button
+                  type="button"
+                  disabled={!isOnline || isAutoTaggingCategory}
+                  onClick={() => void handleAutoTagCategory()}
+                  title={
+                    !isOnline
+                      ? "Cần kết nối mạng để AI tự gắn tag"
+                      : "AI tự động phân tích & gắn Smart Tag cho toàn bộ ảnh chưa có tag trong danh mục"
+                  }
+                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-3 text-xs font-bold text-white shadow-2xs transition-all hover:from-violet-500 hover:to-indigo-500 active:scale-95 disabled:opacity-60 dark:from-violet-600 dark:to-indigo-500 dark:hover:from-violet-500 dark:hover:to-indigo-400"
+                >
+                  <Sparkles className={`h-3.5 w-3.5 ${isAutoTaggingCategory ? "animate-spin" : ""}`} />
+                  <span>
+                    {isAutoTaggingCategory && autoTagProgress
+                      ? `Đang quét ${autoTagProgress.done}/${autoTagProgress.total}...`
+                      : `AI gắn tag (${untaggedGalleryItems.length})`}
+                  </span>
+                </button>
+              )}
+
+              {allGalleryViewerItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleToggleBatchTagMode}
+                  aria-pressed={isBatchTagMode}
+                  className={`inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors ${
+                    isBatchTagMode
+                      ? "border-amber-500 bg-amber-500 text-zinc-950 shadow-2xs"
+                      : "border-zinc-200 bg-white text-zinc-700 hover:border-amber-400 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
+                  }`}
+                >
+                  <Tag className="h-3.5 w-3.5" />
+                  <span>Gắn tag nhanh</span>
+                </button>
+              )}
+
+              {galleryViewerItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={openRandomGalleryImage}
+                  title="Quay ảnh ngẫu nhiên trong danh mục"
+                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2.5 text-xs font-bold text-violet-700 transition-colors hover:bg-violet-100 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-200"
+                >
+                  <Dices className="h-3.5 w-3.5" />
+                  <span>Quay ảnh</span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -2473,100 +2554,13 @@ function MainApp() {
                 <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showInspirationDrawer ? "rotate-180" : ""}`} />
               </button>
 
-              <button
-                type="button"
-                onClick={() => setActiveAdvisorModal({ pose: null, categoryName: currentCategory.label })}
-                className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl bg-violet-600 px-2.5 text-xs font-bold text-white hover:bg-violet-500"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>Trợ lý AI</span>
-              </button>
-
-              {currentCategoryCloudPhotoIds.length > 0 && (
-                <button
-                  type="button"
-                  disabled={isOffline || isDownloadingCategoryOffline || isCurrentCategoryOfflineComplete}
-                  onClick={() => void handleDownloadCategoryForOffline()}
-                  title={
-                    isCurrentCategoryOfflineComplete
-                      ? "Danh mục đã lưu đủ ảnh offline trên thiết bị"
-                      : isOffline
-                      ? "Cần kết nối mạng để tải ảnh offline"
-                      : "Tải toàn bộ ảnh danh mục này vào máy để xem offline"
-                  }
-                  className={`inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors disabled:opacity-70 ${
-                    isCurrentCategoryOfflineComplete
-                      ? "border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
-                      : "border-zinc-200 bg-white text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                  }`}
-                >
-                  <Download className="h-3.5 w-3.5" />
-                  <span>
-                    {isDownloadingCategoryOffline && offlineDownloadProgress
-                      ? `Đang tải ${offlineDownloadProgress.done}/${offlineDownloadProgress.total}...`
-                      : isCurrentCategoryOfflineComplete
-                      ? "✓ Đủ offline"
-                      : `Tải offline (${currentCategoryOfflineReadyCount}/${currentCategoryCloudPhotoIds.length})`}
-                  </span>
-                </button>
-              )}
-
-              {galleryViewerItems.length > 0 && (
-                <button
-                  type="button"
-                  onClick={openRandomGalleryImage}
-                  title="Quay ảnh ngẫu nhiên trong danh mục"
-                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2.5 text-xs font-bold text-violet-700 hover:bg-violet-100 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-200"
-                >
-                  <Dices className="h-3.5 w-3.5" />
-                  <span>Quay ảnh</span>
-                </button>
-              )}
-
-              {allGalleryViewerItems.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleToggleBatchTagMode}
-                  aria-pressed={isBatchTagMode}
-                  className={`inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border px-2.5 text-xs font-bold transition-colors ${
-                    isBatchTagMode
-                      ? "border-amber-500 bg-amber-500 text-zinc-950 shadow-2xs"
-                      : "border-zinc-200 bg-white text-zinc-700 hover:border-amber-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                  }`}
-                >
-                  <Tag className="h-3.5 w-3.5" />
-                  <span>Gắn tag nhanh</span>
-                </button>
-              )}
-
-              {untaggedGalleryItems.length > 0 && (
-                <button
-                  type="button"
-                  disabled={!isOnline || isAutoTaggingCategory}
-                  onClick={() => void handleAutoTagCategory()}
-                  title={
-                    !isOnline
-                      ? "Cần kết nối mạng để AI tự gắn tag"
-                      : "AI tự động phân tích & gắn Smart Tag cho toàn bộ ảnh chưa có tag trong danh mục"
-                  }
-                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-violet-200 bg-violet-50 px-2.5 text-xs font-bold text-violet-700 transition-colors hover:bg-violet-100 disabled:opacity-60 dark:border-violet-800 dark:bg-violet-950/50 dark:text-violet-200"
-                >
-                  <Sparkles className={`h-3.5 w-3.5 ${isAutoTaggingCategory ? "animate-spin" : ""}`} />
-                  <span>
-                    {isAutoTaggingCategory && autoTagProgress
-                      ? `Đang quét ${autoTagProgress.done}/${autoTagProgress.total}...`
-                      : `AI gắn tag (${untaggedGalleryItems.length})`}
-                  </span>
-                </button>
-              )}
-
               {currentCategoryIsPublic && (
                 <button
                   type="button"
                   disabled={isCreatingQr}
                   onClick={() => void createCategoryQr(currentSection as "kyyeu" | "canhan", currentCategory.id, currentCategory.label)}
                   title="Tạo mã QR chia sẻ danh mục công khai"
-                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-bold text-zinc-700 hover:border-amber-400 disabled:opacity-60 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                  className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-white px-2.5 text-xs font-bold text-zinc-700 transition-colors hover:border-amber-400 disabled:opacity-60 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200"
                 >
                   <QrCode className="h-3.5 w-3.5" />
                   <span>{isCreatingQr ? "Đang tạo…" : "Mã QR"}</span>
@@ -2651,9 +2645,9 @@ function MainApp() {
 
             {/* Multi-Session Shotlist bar + Shotlist & Captured quick filter bar */}
             {allGalleryViewerItems.length > 0 && (
-              <div className="space-y-1.5">
+              <div className="space-y-2 pt-0.5">
                 {activeShotlistSession && (
-                  <div className="rounded-2xl border border-zinc-200/80 bg-white px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
+                  <div className="rounded-2xl border border-zinc-200/80 bg-white px-3 py-2 shadow-2xs dark:border-zinc-800 dark:bg-zinc-900">
                     <div className="flex items-center gap-1.5">
                       <select
                         aria-label="Chọn buổi chụp Shotlist"
@@ -2749,7 +2743,7 @@ function MainApp() {
                   </div>
                 )}
 
-                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-0.5">
+                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                   {([
                     { id: "all", label: `Tất cả (${allGalleryViewerItems.length})` },
                     { id: "shotlist", label: `Shotlist (${categoryShotlistCount})` },

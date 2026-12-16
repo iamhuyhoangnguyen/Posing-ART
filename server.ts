@@ -2731,7 +2731,7 @@ function getAiErrorMessage(error: any, fallback: string): string {
 
 // 1. Analyze Pose using gemini-3.1-pro-preview
 app.post("/api/ai/creative-chat", async (req, res) => {
-  let activeModel = "gemini-3.6-flash";
+  let activeModel = "gemini-3.1-flash-lite";
   try {
     const {
       model = "chatgpt",
@@ -2826,13 +2826,13 @@ Hãy cấu trúc câu trả lời mạch lạc theo các mục sau (dùng địn
     }
 
     let response: any = null;
-    const chatModels = ["gemini-3.6-flash", "gemini-3.8-flash"];
+    const chatModels = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"];
     activeModel = chatModels[0];
     response = await withGeminiUnavailableRetry(
-      () => withAiTimeout(ai.models.generateContent({ model: activeModel, contents: { parts } })),
+      () => withAiTimeout(ai.models.generateContent({ model: activeModel, contents: { parts } }), 20_000),
       {
         onRetry: (retryNumber, delayMs) => {
-          if (retryNumber === 2) activeModel = chatModels[1];
+          activeModel = chatModels[Math.min(retryNumber, chatModels.length - 1)];
           console.warn(`[AI Creative] ${activeModel} retry ${retryNumber}/2 after Gemini 503/UNAVAILABLE; wait ${delayMs}ms`);
         },
       },
@@ -2896,9 +2896,8 @@ app.post("/api/ai/analyze-pose", async (req, res) => {
     });
 
     const modelsToTry = [
-      "gemini-3.6-flash",
-      "gemini-3.1-pro-preview",
-      "gemini-3.8-flash",
+      "gemini-3.1-flash-lite",
+      "gemini-3-flash-preview",
     ];
     let response: any = null;
     let lastError: any = null;
@@ -2924,7 +2923,7 @@ app.post("/api/ai/analyze-pose", async (req, res) => {
           config: {
             responseMimeType: "application/json",
           },
-        })),
+        }), 20_000),
         {
           onRetry: (retryNumber, delayMs) => {
             activeModelIndex = Math.min(retryNumber, modelsToTry.length - 1);
@@ -3000,7 +2999,7 @@ Tuyệt đối không tự bịa tag ID ngoài 13 ID trên.
 
 Chỉ trả về JSON hợp lệ.`;
 
-    const modelsToTry = ["gemini-3.6-flash", "gemini-3.8-flash"];
+    const modelsToTry = ["gemini-3.1-flash-lite", "gemini-3-flash-preview"];
     let activeModelIndex = 0;
     const activeModel = () => modelsToTry[activeModelIndex];
 
@@ -3026,7 +3025,7 @@ Chỉ trả về JSON hợp lệ.`;
               responseMimeType: "application/json",
             },
           }),
-          30_000,
+          20_000,
         ),
       {
         onRetry: (retryNumber, delayMs) => {

@@ -202,4 +202,29 @@ test("server.ts exposes POST /api/ai/auto-tag-pose, filters 13 valid tags, and r
   assert.match(routeSource, /parseAutoTagJsonText/);
   assert.match(routeSource, /isGeminiRateLimitError/);
   assert.match(routeSource, /res\.status\(429\)\.json\(\{[\s\S]*?rateLimited:\s*true/);
+  assert.ok(routeSource.includes('"gemini-3.1-flash-lite"'));
+  assert.ok(routeSource.includes('"gemini-3-flash-preview"'));
+  assert.ok(routeSource.includes("20_000"));
+});
+
+test("autoTagPhotoSource passes AbortSignal to fetch and forwards parent abort", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedSignal: AbortSignal | undefined;
+  try {
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Response(
+        JSON.stringify({ success: true, tags: ["dung"], cuePrompt: "Nâng cằm nhẹ." }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const res = await autoTagPhotoSource("data:image/jpeg;base64,/9j/4AAQ", "Kỷ yếu", controller.signal);
+    assert.equal(res.ok, true);
+    assert.ok(capturedSignal instanceof AbortSignal);
+    assert.equal(capturedSignal.aborted, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

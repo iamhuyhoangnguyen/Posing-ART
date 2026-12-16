@@ -32,7 +32,8 @@ export interface RunAutoTagQueueOptions<T> {
   tagger?: (source: Blob | string, categoryLabel?: string, signal?: AbortSignal) => Promise<AutoTagResult>;
 }
 
-const DEFAULT_AUTO_TAG_DELAY_MS = 1500;
+const DEFAULT_DELAY_MS = 600;
+const AUTO_TAG_REQUEST_TIMEOUT_MS = 25_000;
 const AUTO_TAG_MAX_EDGE = 480;
 const AUTO_TAG_JPEG_QUALITY = 0.72;
 
@@ -97,8 +98,17 @@ export async function autoTagPhotoSource(
     return { ok: false, tags: [], cuePrompt: "", error: "Thiết bị đang ngoại tuyến." };
   }
 
+  const requestController = new AbortController();
+  let timedOut = false;
+  const onParentAbort = () => requestController.abort();
+  signal?.addEventListener("abort", onParentAbort, { once: true });
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    requestController.abort();
+  }, AUTO_TAG_REQUEST_TIMEOUT_MS);
+
   try {
-    const imageDataUrl = await sourceToCompactDataUrl(source, signal);
+    const imageDataUrl = await sourceToCompactDataUrl(source, requestController.signal);
     if (!/^data:image\/(?:jpeg|jpg|png|webp|gif);base64,/i.test(imageDataUrl)) {
       return { ok: false, tags: [], cuePrompt: "", error: "Định dạng ảnh không được hỗ trợ." };
     }
@@ -110,7 +120,7 @@ export async function autoTagPhotoSource(
         imageDataUrl,
         ...(categoryLabel ? { categoryLabel } : {}),
       }),
-      signal,
+      signal: requestController.signal,
     });
 
     const payload = (await res.json().catch(() => ({}))) as {
@@ -150,7 +160,13 @@ export async function autoTagPhotoSource(
       cuePrompt: sanitized.cuePrompt,
     };
   } catch (error) {
-    if (isAbortError(error) || signal?.aborted) {
+    if (signal?.aborted) {
+      return { ok: false, tags: [], cuePrompt: "", error: "Đã dừng." };
+    }
+    if (timedOut) {
+      return { ok: false, tags: [], cuePrompt: "", error: "AI phản hồi quá thời gian chờ (25s)." };
+    }
+    if (isAbortError(error)) {
       return { ok: false, tags: [], cuePrompt: "", error: "Đã dừng." };
     }
     return {
@@ -159,6 +175,9 @@ export async function autoTagPhotoSource(
       cuePrompt: "",
       error: error instanceof Error ? error.message : "Không thể kết nối AI gắn tag.",
     };
+  } finally {
+    clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onParentAbort);
   }
 }
 
@@ -183,7 +202,7 @@ export async function runAutoTagQueue<T>(
   options: RunAutoTagQueueOptions<T>,
 ): Promise<AutoTagQueueSummary> {
   const total = items.length;
-  const delayMs = options.delayMs ?? DEFAULT_AUTO_TAG_DELAY_MS;
+  const delayMs = options.delayMs ?? DEFAULT_DELAY_MS;
   const tagger = options.tagger ?? autoTagPhotoSource;
   let done = 0;
   let tagged = 0;
