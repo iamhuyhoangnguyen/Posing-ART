@@ -29,6 +29,18 @@ import {
 import { AddVisualIdeaModal } from "./AddVisualIdeaModal";
 import { getRednoteChineseSearchUrl } from "../utils/rednoteTranslator";
 import { InspirationSearchLink } from "./InspirationSearchLink";
+import { safeGetLocalStorage, safeSetLocalStorage } from "../utils/safeStorage";
+
+function readJsonStorage<T>(key: string, fallback: T): T {
+  const saved = safeGetLocalStorage(key);
+  if (!saved) return fallback;
+  try {
+    return JSON.parse(saved) as T;
+  } catch (e) {
+    console.error(e);
+    return fallback;
+  }
+}
 
 interface VisualIdeaLibrarySectionProps {
   onBackToHome: () => void;
@@ -42,46 +54,22 @@ export const VisualIdeaLibrarySection: React.FC<VisualIdeaLibrarySectionProps> =
   existingCanhanData = [],
 }) => {
   // Locations State (persisted in localStorage)
-  const [locations, setLocations] = useState<VisualIdeaLocation[]>(() => {
-    const saved = localStorage.getItem("visual-idea-locations-v1");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        console.error(e);
-      }
-    }
-    return INITIAL_VISUAL_LOCATIONS;
-  });
+  const [locations, setLocations] = useState<VisualIdeaLocation[]>(() =>
+    readJsonStorage("visual-idea-locations-v1", INITIAL_VISUAL_LOCATIONS),
+  );
 
   // Ideas State (persisted in localStorage)
-  const [ideas, setIdeas] = useState<VisualIdeaItem[]>(() => {
-    const saved = localStorage.getItem("visual-idea-items-v1");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        console.error(e);
-      }
-    }
-    return INITIAL_VISUAL_IDEAS;
-  });
+  const [ideas, setIdeas] = useState<VisualIdeaItem[]>(() =>
+    readJsonStorage("visual-idea-items-v1", INITIAL_VISUAL_IDEAS),
+  );
 
   // Active Location filter (null = All)
   const [activeLocId, setActiveLocId] = useState<string>("loc-garden");
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedMood, setSelectedMood] = useState<string>("all");
-  const [favorites, setFavorites] = useState<string[]>(() => {
-    const saved = localStorage.getItem("visual-idea-favorites");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        console.error(e);
-      }
-    }
-    return [];
-  });
+  const [favorites, setFavorites] = useState<string[]>(() =>
+    readJsonStorage("visual-idea-favorites", []),
+  );
 
   // Modal to add new location / idea
   const [showAddModal, setShowAddModal] = useState(false);
@@ -94,12 +82,12 @@ export const VisualIdeaLibrarySection: React.FC<VisualIdeaLibrarySectionProps> =
 
   const saveLocations = (newLocs: VisualIdeaLocation[]) => {
     setLocations(newLocs);
-    localStorage.setItem("visual-idea-locations-v1", JSON.stringify(newLocs));
+    safeSetLocalStorage("visual-idea-locations-v1", JSON.stringify(newLocs));
   };
 
   const saveIdeas = (newIdeas: VisualIdeaItem[]) => {
     setIdeas(newIdeas);
-    localStorage.setItem("visual-idea-items-v1", JSON.stringify(newIdeas));
+    safeSetLocalStorage("visual-idea-items-v1", JSON.stringify(newIdeas));
   };
 
   const handleToggleFavorite = (ideaId: string, e: React.MouseEvent) => {
@@ -111,7 +99,7 @@ export const VisualIdeaLibrarySection: React.FC<VisualIdeaLibrarySectionProps> =
       updated = [...favorites, ideaId];
     }
     setFavorites(updated);
-    localStorage.setItem("visual-idea-favorites", JSON.stringify(updated));
+    safeSetLocalStorage("visual-idea-favorites", JSON.stringify(updated));
   };
 
   const handleAddLocation = (newLoc: VisualIdeaLocation) => {

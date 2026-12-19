@@ -1,31 +1,56 @@
 import { UserAccount } from "../types";
 import { serverUrl } from "../services/apiUrl";
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from "./safeStorage";
 
 const CURRENT_USER_KEY = "posing_art_current_user";
 const SAVED_SESSION_KEY = "posing_art_saved_session";
 const REGISTERED_USERS_KEY = "posing_art_local_registered_users";
 
+function safeGetSessionStorage(key: string): string | null {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetSessionStorage(key: string, value: string): void {
+  try {
+    sessionStorage.setItem(key, value);
+  } catch {
+    // Ignore storage access errors in private mode / restricted WebViews.
+  }
+}
+
+function safeRemoveSessionStorage(key: string): void {
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage access errors in private mode / restricted WebViews.
+  }
+}
+
 // Older releases kept locally-created passwords in plain text; those fake accounts cannot authenticate to the server.
-if (typeof localStorage !== "undefined") localStorage.removeItem(REGISTERED_USERS_KEY);
+if (typeof window !== "undefined") safeRemoveLocalStorage(REGISTERED_USERS_KEY);
 export function getSavedSessionSetting(): boolean {
-  const val = localStorage.getItem(SAVED_SESSION_KEY);
+  const val = safeGetLocalStorage(SAVED_SESSION_KEY);
   return val === null ? true : val === "true"; // default true so user doesn't have to log in repeatedly
 }
 
 export function setSavedSessionSetting(save: boolean): void {
-  localStorage.setItem(SAVED_SESSION_KEY, String(save));
+  safeSetLocalStorage(SAVED_SESSION_KEY, String(save));
 }
 
 export function getCurrentUser(): UserAccount | null {
   try {
-    const userStr = localStorage.getItem(CURRENT_USER_KEY) || sessionStorage.getItem(CURRENT_USER_KEY);
+    const userStr = safeGetLocalStorage(CURRENT_USER_KEY) || safeGetSessionStorage(CURRENT_USER_KEY);
     if (!userStr) return null;
     const user = JSON.parse(userStr) as UserAccount;
     if (!user.token?.includes(".")) {
-      localStorage.removeItem(CURRENT_USER_KEY);
-      sessionStorage.removeItem(CURRENT_USER_KEY);
-      localStorage.removeItem("posing_art_admin_token");
-      sessionStorage.removeItem("posing_art_admin_token");
+      safeRemoveLocalStorage(CURRENT_USER_KEY);
+      safeRemoveSessionStorage(CURRENT_USER_KEY);
+      safeRemoveLocalStorage("posing_art_admin_token");
+      safeRemoveSessionStorage("posing_art_admin_token");
       return null;
     }
     return user;
@@ -91,29 +116,29 @@ export function canUserDeletePhotos(): boolean {
 
 export function saveUserSession(user: UserAccount, remember: boolean = true): void {
   const json = JSON.stringify(user);
-  localStorage.removeItem("posing_art_admin_token");
-  sessionStorage.removeItem("posing_art_admin_token");
+  safeRemoveLocalStorage("posing_art_admin_token");
+  safeRemoveSessionStorage("posing_art_admin_token");
   if (remember) {
-    localStorage.setItem(CURRENT_USER_KEY, json);
-    localStorage.setItem(SAVED_SESSION_KEY, "true");
+    safeSetLocalStorage(CURRENT_USER_KEY, json);
+    safeSetLocalStorage(SAVED_SESSION_KEY, "true");
     // Also set admin storage key for backward compatibility
     if (user.role === "admin") {
-      if (user.token) localStorage.setItem("posing_art_admin_token", user.token);
+      if (user.token) safeSetLocalStorage("posing_art_admin_token", user.token);
     }
   } else {
-    sessionStorage.setItem(CURRENT_USER_KEY, json);
-    localStorage.removeItem(CURRENT_USER_KEY);
+    safeSetSessionStorage(CURRENT_USER_KEY, json);
+    safeRemoveLocalStorage(CURRENT_USER_KEY);
     if (user.role === "admin") {
-      if (user.token) sessionStorage.setItem("posing_art_admin_token", user.token);
+      if (user.token) safeSetSessionStorage("posing_art_admin_token", user.token);
     }
   }
 }
 
 export function logoutUser(): void {
-  localStorage.removeItem(CURRENT_USER_KEY);
-  sessionStorage.removeItem(CURRENT_USER_KEY);
-  localStorage.removeItem("posing_art_admin_token");
-  sessionStorage.removeItem("posing_art_admin_token");
+  safeRemoveLocalStorage(CURRENT_USER_KEY);
+  safeRemoveSessionStorage(CURRENT_USER_KEY);
+  safeRemoveLocalStorage("posing_art_admin_token");
+  safeRemoveSessionStorage("posing_art_admin_token");
   // Notify window of auth change
   window.dispatchEvent(new Event("auth_state_changed"));
 }

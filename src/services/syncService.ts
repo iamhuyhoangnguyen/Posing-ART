@@ -8,6 +8,40 @@ const LOCAL_RECORDS_KEY_PREFIX = "posing_art_cloud_cache_";
 const OFFLINE_QUEUE_KEY = "posing_art_offline_sync_queue";
 const LAST_SYNC_KEY_PREFIX = "posing_art_last_sync_timestamp_";
 const TOKEN_REFRESH_BUFFER_SECONDS = 5 * 60;
+const SYNC_FETCH_TIMEOUT_MS = 25_000;
+export const OFFLINE_SYNC_BATCH_SIZE = 200;
+
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = SYNC_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const parentSignal = init.signal;
+  let onParentAbort: (() => void) | undefined;
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      onParentAbort = () => controller.abort(parentSignal.reason);
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    controller.abort(new Error(`Sync request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
 
 function getTokenExpiration(token: string): number | null {
   try {
@@ -45,7 +79,7 @@ async function fetchWithUserAuth(
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${activeUser.token || ""}`);
     headers.set("x-user-id", activeUser.id);
-    return fetch(url, { ...init, headers });
+    return fetchWithTimeout(url, { ...init, headers });
   };
 
   let response = await send(user);
@@ -187,14 +221,14 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
   }
 
   const userId = user.id;
-  const localCache = getLocalCachedRecords(userId);
   const offlineQueue = getOfflineQueue().filter((r) => r.userId === userId);
 
   let syncedOfflineCount = 0;
 
   try {
-    // 1. If we have offline queued records, push them first
-    if (offlineQueue.length > 0) {
+    // 1. If we have offline queued records, push them first in bounded batches to avoid HTTP 413.
+    for (let offset = 0; offset < offlineQueue.length; offset += OFFLINE_SYNC_BATCH_SIZE) {
+      const batch = offlineQueue.slice(offset, offset + OFFLINE_SYNC_BATCH_SIZE);
       const pushRes = await fetchWithUserAuth(serverUrl("/api/user/sync"), {
         method: "POST",
         headers: {
@@ -202,17 +236,17 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
         },
         body: JSON.stringify({
           userId,
-          records: offlineQueue,
+          records: batch,
           clientTime: Date.now(),
         }),
       }, user);
 
       if (pushRes.ok) {
-        syncedOfflineCount = offlineQueue.length;
-        // Only remove records that were actually included in this request and
+        syncedOfflineCount += batch.length;
+        // Only remove records that were actually included in this batch and
         // have not been edited again while the request was in flight.
-        const pushedById = new Map(offlineQueue.map((r) => [r.id, r]));
-        const pushedVersions = new Map(offlineQueue.map((r) => [r.id, JSON.stringify(r)]));
+        const pushedById = new Map(batch.map((r) => [r.id, r]));
+        const pushedVersions = new Map(batch.map((r) => [r.id, JSON.stringify(r)]));
         const remainingQueue = getOfflineQueue().filter((r) =>
           r.userId !== userId || pushedVersions.get(r.id) !== JSON.stringify(r)
         );
@@ -226,20 +260,24 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
             accepted?: Array<{ id: string; updatedAt: number }>;
             conflicts?: UserCloudRecord[];
           };
+          const latestCacheAfterPush = getLocalCachedRecords(userId);
+          let cacheUpdated = false;
           if (Array.isArray(pushBody?.accepted)) {
             for (const item of pushBody.accepted) {
               if (!item || typeof item.id !== "string" || typeof item.updatedAt !== "number" || !Number.isFinite(item.updatedAt)) continue;
               const pushed = pushedById.get(item.id);
-              const cached = localCache[item.id];
+              const cached = latestCacheAfterPush[item.id];
               if (cached && (!pushed || cached.updatedAt === pushed.updatedAt)) {
-                localCache[item.id] = { ...cached, updatedAt: item.updatedAt };
+                latestCacheAfterPush[item.id] = { ...cached, updatedAt: item.updatedAt };
+                cacheUpdated = true;
               }
             }
           } else if (typeof pushBody?.serverTime === "number" && Number.isFinite(pushBody.serverTime)) {
-            for (const pushed of offlineQueue) {
-              const cached = localCache[pushed.id];
+            for (const pushed of batch) {
+              const cached = latestCacheAfterPush[pushed.id];
               if (cached && cached.updatedAt === pushed.updatedAt && cached.updatedAt > pushBody.serverTime) {
-                localCache[pushed.id] = { ...cached, updatedAt: pushBody.serverTime };
+                latestCacheAfterPush[pushed.id] = { ...cached, updatedAt: pushBody.serverTime };
+                cacheUpdated = true;
               }
             }
           }
@@ -247,11 +285,15 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
             for (const conflict of pushBody.conflicts) {
               if (!conflict || typeof conflict.id !== "string") continue;
               const pushed = pushedById.get(conflict.id);
-              const cached = localCache[conflict.id];
+              const cached = latestCacheAfterPush[conflict.id];
               if (!cached || !pushed || cached.updatedAt === pushed.updatedAt) {
-                localCache[conflict.id] = conflict;
+                latestCacheAfterPush[conflict.id] = conflict;
+                cacheUpdated = true;
               }
             }
+          }
+          if (cacheUpdated) {
+            saveLocalCachedRecords(userId, latestCacheAfterPush);
           }
         } catch {
           // Non-JSON or empty response; subsequent GET /api/user/sync still reconciles state.
@@ -267,8 +309,11 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
         console.warn("[User Sync] Offline queue push failed:", {
           status: pushRes.status,
           error: serverError || pushRes.statusText,
-          recordCount: offlineQueue.length,
+          recordCount: batch.length,
+          batchOffset: offset,
+          totalQueue: offlineQueue.length,
         });
+        break;
       }
     }
 
@@ -286,7 +331,9 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
     const data: UserCloudSyncResponse = await fetchRes.json();
     const serverRecords = data.records || [];
 
-    // 3. Merge server records into local cache with Last-Write-Wins
+    // 3. Re-read the latest local cache right before merging so concurrent syncRecord() writes
+    //    made while network requests were in flight are never overwritten by a stale snapshot.
+    const localCache = getLocalCachedRecords(userId);
     for (const serverRec of serverRecords) {
       const localRec = localCache[serverRec.id];
       if (!localRec || serverRec.updatedAt >= localRec.updatedAt) {
@@ -319,7 +366,7 @@ async function performFullSyncInternal(): Promise<FullSyncResult> {
     console.warn("Sync failed (running in offline mode):", err);
     return {
       success: false,
-      recordsCount: Object.keys(localCache).length,
+      recordsCount: Object.keys(getLocalCachedRecords(userId)).length,
       syncedOfflineCount: 0,
       error: err.message,
     };

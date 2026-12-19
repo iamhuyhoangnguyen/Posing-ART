@@ -3,9 +3,34 @@
 // Admin authentication is strictly required for DELETING photos or DELETING poses/categories.
 
 import { serverUrl } from "../services/apiUrl";
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage } from "./safeStorage";
 import { getCurrentUser, getSavedSessionSetting, saveUserSession } from "./userAuth";
 
 const ADMIN_STORAGE_KEY = "posing_art_admin_token";
+
+function safeGetSessionStorage(key: string): string | null {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeSetSessionStorage(key: string, value: string): void {
+  try {
+    sessionStorage.setItem(key, value);
+  } catch {
+    // Ignore storage access errors in private mode / restricted WebViews.
+  }
+}
+
+function safeRemoveSessionStorage(key: string): void {
+  try {
+    sessionStorage.removeItem(key);
+  } catch {
+    // Ignore storage access errors in private mode / restricted WebViews.
+  }
+}
 
 export function getStoredAdminPin(): string {
   return "";
@@ -28,12 +53,12 @@ export async function setStoredAdminPin(newPin: string): Promise<boolean> {
 
 export function isAdminAuthenticated(): boolean {
   try {
-    const sessionToken = sessionStorage.getItem(ADMIN_STORAGE_KEY);
-    const localToken = localStorage.getItem(ADMIN_STORAGE_KEY);
+    const sessionToken = safeGetSessionStorage(ADMIN_STORAGE_KEY);
+    const localToken = safeGetLocalStorage(ADMIN_STORAGE_KEY);
     const token = sessionToken || localToken;
     if (token?.includes(".")) return true;
-    sessionStorage.removeItem(ADMIN_STORAGE_KEY);
-    localStorage.removeItem(ADMIN_STORAGE_KEY);
+    safeRemoveSessionStorage(ADMIN_STORAGE_KEY);
+    safeRemoveLocalStorage(ADMIN_STORAGE_KEY);
     return false;
   } catch {
     return false;
@@ -54,9 +79,9 @@ export async function loginAsAdmin(pin: string, remember: boolean = false): Prom
       const data = await res.json();
       if (data.success && data.token) {
         if (remember) {
-          localStorage.setItem(ADMIN_STORAGE_KEY, data.token);
+          safeSetLocalStorage(ADMIN_STORAGE_KEY, data.token);
         } else {
-          sessionStorage.setItem(ADMIN_STORAGE_KEY, data.token);
+          safeSetSessionStorage(ADMIN_STORAGE_KEY, data.token);
         }
         window.dispatchEvent(new Event("auth_state_changed"));
         return true;
@@ -70,13 +95,13 @@ export async function loginAsAdmin(pin: string, remember: boolean = false): Prom
 }
 
 export function logoutAdmin(): void {
-  sessionStorage.removeItem(ADMIN_STORAGE_KEY);
-  localStorage.removeItem(ADMIN_STORAGE_KEY);
+  safeRemoveSessionStorage(ADMIN_STORAGE_KEY);
+  safeRemoveLocalStorage(ADMIN_STORAGE_KEY);
   window.dispatchEvent(new Event("auth_state_changed"));
 }
 
 export function getAdminToken(): string | null {
-  return sessionStorage.getItem(ADMIN_STORAGE_KEY) || localStorage.getItem(ADMIN_STORAGE_KEY);
+  return safeGetSessionStorage(ADMIN_STORAGE_KEY) || safeGetLocalStorage(ADMIN_STORAGE_KEY);
 }
 
 export type AdminVerificationResult = "admin" | "denied" | "unavailable";
@@ -121,8 +146,8 @@ async function verifyAdminToken(token: string): Promise<AdminVerificationResult>
     if (currentUser?.token === token) {
       saveUserSession({ ...currentUser, token: refreshedToken }, getSavedSessionSetting());
     }
-    if (localStorage.getItem(ADMIN_STORAGE_KEY)) localStorage.setItem(ADMIN_STORAGE_KEY, refreshedToken);
-    else if (sessionStorage.getItem(ADMIN_STORAGE_KEY)) sessionStorage.setItem(ADMIN_STORAGE_KEY, refreshedToken);
+    if (safeGetLocalStorage(ADMIN_STORAGE_KEY)) safeSetLocalStorage(ADMIN_STORAGE_KEY, refreshedToken);
+    else if (safeGetSessionStorage(ADMIN_STORAGE_KEY)) safeSetSessionStorage(ADMIN_STORAGE_KEY, refreshedToken);
 
     try {
       response = await fetch(serverUrl("/api/auth/verify-admin"), {

@@ -146,14 +146,28 @@ export const GalleryLightbox: React.FC<GalleryLightboxProps> = ({
 
   const itemTags = currentItem?.tags ?? currentItem?.localPhoto?.tags;
   const itemCuePrompt = currentItem?.cuePrompt ?? currentItem?.localPhoto?.cuePrompt;
+  const prevItemKeyRef = useRef<string | undefined>(undefined);
+  const showMetadataDrawerRef = useRef(showMetadataDrawer);
+  showMetadataDrawerRef.current = showMetadataDrawer;
 
-  // Sync draft tags & cuePrompt when switching image or when item metadata updates
+  // Sync draft tags & cuePrompt when switching image, or when item metadata updates while drawer is closed
   useEffect(() => {
-    setDraftTags(normalizePoseTags(itemTags));
-    setDraftCuePrompt(normalizeCuePrompt(itemCuePrompt));
-    setMetadataNotice(null);
-    setCueAiError("");
-    setCoverSaved(false);
+    const itemKeyChanged = prevItemKeyRef.current !== currentItem?.key;
+    prevItemKeyRef.current = currentItem?.key;
+
+    if (itemKeyChanged) {
+      setDraftTags(normalizePoseTags(itemTags));
+      setDraftCuePrompt(normalizeCuePrompt(itemCuePrompt));
+      setMetadataNotice(null);
+      setCueAiError("");
+      setCoverSaved(false);
+      return;
+    }
+
+    if (!showMetadataDrawerRef.current) {
+      setDraftTags(normalizePoseTags(itemTags));
+      setDraftCuePrompt(normalizeCuePrompt(itemCuePrompt));
+    }
   }, [currentItem?.key, itemTags, itemCuePrompt]);
 
   if (!currentItem) return null;

@@ -10,17 +10,19 @@ export const PwaUpdateBanner: React.FC = () => {
   const registrationRef = useRef<ServiceWorkerRegistration | null>(null);
   const updateSWRef = useRef<((reloadPage?: boolean) => Promise<void>) | null>(null);
   const lastCheckAtRef = useRef<number>(0);
+  const resetTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    let isMounted = true;
+    isMountedRef.current = true;
 
     const updateSW = registerSW({
       immediate: true,
       onNeedRefresh() {
-        if (isMounted) setNeedRefresh(true);
+        if (isMountedRef.current) setNeedRefresh(true);
       },
       onRegisteredSW(_swUrl, registration) {
-        if (isMounted && registration) {
+        if (isMountedRef.current && registration) {
           registrationRef.current = registration;
         }
       },
@@ -39,7 +41,11 @@ export const PwaUpdateBanner: React.FC = () => {
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
     return () => {
-      isMounted = false;
+      isMountedRef.current = false;
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, []);
@@ -49,11 +55,26 @@ export const PwaUpdateBanner: React.FC = () => {
   const handleApplyUpdate = async () => {
     if (isUpdating || !updateSWRef.current) return;
     setIsUpdating(true);
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      if (isMountedRef.current) {
+        setIsUpdating(false);
+      }
+    }, 6_000);
     try {
       await updateSWRef.current(true);
     } catch (error) {
       console.error("Không thể cập nhật ứng dụng:", error);
-      setIsUpdating(false);
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
+        resetTimerRef.current = null;
+      }
+      if (isMountedRef.current) {
+        setIsUpdating(false);
+      }
     }
   };
 

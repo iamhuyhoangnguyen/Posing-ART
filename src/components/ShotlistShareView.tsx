@@ -31,9 +31,13 @@ export const ShotlistShareView: React.FC<ShotlistShareViewProps> = ({ token }) =
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setLoading(true);
     setError("");
-    fetch(serverUrl(`/api/public/shotlist/${encodeURIComponent(token)}`), { cache: "no-store" })
+    fetch(serverUrl(`/api/public/shotlist/${encodeURIComponent(token)}`), {
+      cache: "no-store",
+      signal: controller.signal,
+    })
       .then(async (res) => {
         const json = await res.json().catch(() => ({}));
         if (!res.ok || !json.success) {
@@ -45,13 +49,17 @@ export const ShotlistShareView: React.FC<ShotlistShareViewProps> = ({ token }) =
         if (!cancelled) setData(payload);
       })
       .catch((err) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : "Không thể tải Shotlist.");
+        if (cancelled || controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return;
+        }
+        setError(err instanceof Error ? err.message : "Không thể tải Shotlist.");
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [token]);
 

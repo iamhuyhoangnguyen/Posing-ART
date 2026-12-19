@@ -57,11 +57,53 @@ function hmacSha256(key: Buffer | string, data: string): Buffer {
   return createHmac("sha256", key).update(data).digest();
 }
 
-function encodeR2Path(bucket: string, key: string): string {
-  const encodedBucket = encodeURIComponent(bucket);
+const R2_FETCH_TIMEOUT_MS = 20_000;
+export const MAX_R2_FETCH_BYTES = 20 * 1024 * 1024;
+
+export async function fetchWithTimeout(
+  url: string | URL,
+  init: RequestInit = {},
+  timeoutMs = R2_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const parentSignal = init.signal;
+  let onParentAbort: (() => void) | undefined;
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      onParentAbort = () => controller.abort(parentSignal.reason);
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    controller.abort(new Error(`R2 request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+function encodeR2Segment(segment: string): string {
+  return encodeURIComponent(segment).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+}
+
+export function encodeR2Path(bucket: string, key: string): string {
+  const encodedBucket = encodeR2Segment(bucket);
   const encodedKey = key
     .split("/")
-    .map((segment) => encodeURIComponent(segment))
+    .map((segment) => encodeR2Segment(segment))
     .join("/");
   return `/${encodedBucket}/${encodedKey}`;
 }
@@ -153,7 +195,7 @@ export async function uploadBufferToR2(
     contentType,
   });
 
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "PUT",
     headers,
     body: new Uint8Array(buffer),
@@ -183,7 +225,7 @@ export async function fetchObjectFromR2(
     payload: Buffer.alloc(0),
   });
 
-  const response = await fetch(url, {
+  const response = await fetchWithTimeout(url, {
     method: "GET",
     headers,
   });
@@ -193,7 +235,21 @@ export async function fetchObjectFromR2(
     throw new Error(`R2 fetch failed (${response.status})`);
   }
 
+  const rawContentLength = response.headers.get("content-length");
+  if (rawContentLength !== null) {
+    const parsedLength = Number(rawContentLength);
+    if (Number.isFinite(parsedLength) && parsedLength > MAX_R2_FETCH_BYTES) {
+      console.warn(`[R2] Object "${key}" exceeds max fetch size (${parsedLength} > ${MAX_R2_FETCH_BYTES} bytes); skipping.`);
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+  }
+
   const arrayBuffer = await response.arrayBuffer();
+  if (arrayBuffer.byteLength > MAX_R2_FETCH_BYTES) {
+    console.warn(`[R2] Object "${key}" exceeded max fetch size after read (${arrayBuffer.byteLength} > ${MAX_R2_FETCH_BYTES} bytes); skipping.`);
+    return null;
+  }
   const contentType = response.headers.get("content-type")?.split(";")[0].trim() || "image/jpeg";
   return {
     buffer: Buffer.from(arrayBuffer),
@@ -213,7 +269,7 @@ export async function deleteObjectFromR2(key: string): Promise<boolean> {
       payload: Buffer.alloc(0),
     });
 
-    const response = await fetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: "DELETE",
       headers,
     });

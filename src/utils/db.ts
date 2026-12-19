@@ -16,13 +16,38 @@ export class PhotoLimitError extends Error {
 }
 
 let dbInstance: IDBDatabase | null = null;
+const DB_OPEN_TIMEOUT_MS = 10_000;
 
 export function openDatabase(): Promise<IDBDatabase> {
   if (dbInstance) {
     return Promise.resolve(dbInstance);
   }
+  if (typeof indexedDB === "undefined") {
+    return Promise.reject(new Error("IndexedDB không khả dụng trong môi trường hiện tại."));
+  }
 
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let blockedTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (blockedTimer) {
+        clearTimeout(blockedTimer);
+        blockedTimer = null;
+      }
+    };
+    const settleResolve = (db: IDBDatabase) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(db);
+    };
+    const settleReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err instanceof Error ? err : new Error(String(err || "Không thể mở IndexedDB.")));
+    };
+
     const request = indexedDB.open(DB_NAME, DB_VERSION);
 
     request.onupgradeneeded = (event) => {
@@ -37,6 +62,15 @@ export function openDatabase(): Promise<IDBDatabase> {
       }
     };
 
+    request.onblocked = () => {
+      console.warn("[IndexedDB] Database open is blocked by another connection.");
+      if (!blockedTimer) {
+        blockedTimer = setTimeout(() => {
+          settleReject(new Error("IndexedDB đang bị khóa bởi kết nối khác quá lâu."));
+        }, DB_OPEN_TIMEOUT_MS);
+      }
+    };
+
     request.onsuccess = (event) => {
       const db = (event.target as IDBOpenDBRequest).result;
       db.onclose = () => {
@@ -46,13 +80,18 @@ export function openDatabase(): Promise<IDBDatabase> {
         db.close();
         if (dbInstance === db) dbInstance = null;
       };
+      if (settled) {
+        db.close();
+        return;
+      }
       dbInstance = db;
-      resolve(db);
+      settleResolve(db);
     };
 
     request.onerror = (event) => {
-      console.error("IndexedDB error:", (event.target as IDBOpenDBRequest).error);
-      reject((event.target as IDBOpenDBRequest).error);
+      const err = (event.target as IDBOpenDBRequest).error;
+      console.error("IndexedDB error:", err);
+      settleReject(err || new Error("IndexedDB open error"));
     };
   });
 }
@@ -161,21 +200,25 @@ export async function updatePhotoCloudState(
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
+    let updated = false;
     const getReq = store.get(id);
     getReq.onsuccess = () => {
       const item = getReq.result as PhotoRecord | undefined;
       if (!item) {
-        resolve(false);
+        updated = false;
         return;
       }
       item.syncId = syncId;
       if (cloudId) item.cloudId = cloudId;
       if (ownerUserId) item.ownerUserId = ownerUserId;
       const putReq = store.put(item);
-      putReq.onsuccess = () => resolve(true);
+      putReq.onsuccess = () => { updated = true; };
       putReq.onerror = () => reject(putReq.error);
     };
     getReq.onerror = () => reject(getReq.error);
+    tx.oncomplete = () => resolve(updated);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -189,11 +232,12 @@ export async function updateLocalPhotoMedia(
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
+    let updated = false;
     const getReq = store.get(id);
     getReq.onsuccess = () => {
       const item = getReq.result as PhotoRecord | undefined;
       if (!item) {
-        resolve(false);
+        updated = false;
         return;
       }
       item.blob = blob;
@@ -202,10 +246,13 @@ export async function updateLocalPhotoMedia(
         item.imageVersion = imageVersion;
       }
       const putReq = store.put(item);
-      putReq.onsuccess = () => resolve(true);
+      putReq.onsuccess = () => { updated = true; };
       putReq.onerror = () => reject(putReq.error);
     };
     getReq.onerror = () => reject(getReq.error);
+    tx.oncomplete = () => resolve(updated);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -217,11 +264,12 @@ export async function updateLocalPhotoMetadata(
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
+    let updatedItem: PhotoRecord | null = null;
     const getReq = store.get(id);
     getReq.onsuccess = () => {
       const item = getReq.result as PhotoRecord | undefined;
       if (!item) {
-        resolve(null);
+        updatedItem = null;
         return;
       }
       if (patch.tags !== undefined) {
@@ -234,10 +282,13 @@ export async function updateLocalPhotoMetadata(
         item.note = String(patch.note);
       }
       const putReq = store.put(item);
-      putReq.onsuccess = () => resolve(item);
+      putReq.onsuccess = () => { updatedItem = item; };
       putReq.onerror = () => reject(putReq.error);
     };
     getReq.onerror = () => reject(getReq.error);
+    tx.oncomplete = () => resolve(updatedItem);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -256,6 +307,8 @@ export async function getPhotosForPose(poseKey: string): Promise<PhotoRecord[]> 
       resolve(records);
     };
     req.onerror = () => reject(req.error);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -268,6 +321,8 @@ export async function getAllPhotos(): Promise<PhotoRecord[]> {
 
     req.onsuccess = () => resolve((req.result || []) as PhotoRecord[]);
     req.onerror = () => reject(req.error);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -306,8 +361,10 @@ export async function deletePhoto(id: number, cloudId?: string): Promise<void> {
     const store = tx.objectStore(STORE_NAME);
     const req = store.delete(id);
 
-    req.onsuccess = () => resolve();
     req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 
 }
@@ -375,6 +432,8 @@ export async function getPhotoCounts(): Promise<Record<string, number>> {
       cursor.continue();
     };
     req.onerror = () => reject(req.error);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -398,6 +457,8 @@ export async function hasPendingLocalPhotos(): Promise<boolean> {
       cursor.continue();
     };
     req.onerror = () => reject(req.error);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }
 
@@ -457,9 +518,11 @@ export async function bulkImportPhotos(
           if (item.cloudId) existingCloudIds.add(item.cloudId);
           if (item.syncId) existingSyncIds.add(item.syncId);
           importedCount++;
-          resolve();
         };
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
       });
     } catch (e) {
       console.error("Failed to import photo item", e);
@@ -475,7 +538,9 @@ export async function clearAllPhotos(): Promise<void> {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
     const req = store.clear();
-    req.onsuccess = () => resolve();
     req.onerror = () => reject(req.error);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
   });
 }

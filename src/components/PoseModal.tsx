@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useState, useEffect, useMemo, useRef } from "react";
 import { Capacitor } from "@capacitor/core";
 import { motion } from "framer-motion";
 import {
@@ -74,7 +74,19 @@ export const PoseModal: React.FC<PoseModalProps> = ({
   const [uploadProgress, setUploadProgress] = useState<{ done: number; total: number } | null>(null);
   const [autoTagProgress, setAutoTagProgress] = useState<{ done: number; total: number } | null>(null);
   const isMountedRef = useRef(true);
+  const timeoutsRef = useRef<Set<number>>(new Set());
   const fileDragDepth = useRef(0);
+
+  const scheduleTimeout = useCallback((fn: () => void, delayMs: number) => {
+    const id = window.setTimeout(() => {
+      timeoutsRef.current.delete(id);
+      if (isMountedRef.current) {
+        fn();
+      }
+    }, delayMs);
+    timeoutsRef.current.add(id);
+    return id;
+  }, []);
   const photosWithUrls = useMemo(
     () => photos.map((photo) => ({ photo, url: URL.createObjectURL(photo.thumbBlob || photo.blob) })),
     [photos],
@@ -105,6 +117,8 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
+      timeoutsRef.current.forEach((id) => window.clearTimeout(id));
+      timeoutsRef.current.clear();
     };
   }, []);
 
@@ -119,11 +133,25 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [lightboxPhotoIndex, photosWithUrls.length]);
 
-  useEffect(() => {
-    if (poseKey) {
-      loadPhotos();
+  const loadPhotos = useCallback(async () => {
+    try {
+      if (isMountedRef.current) setLoading(true);
+      const items = await getPhotosForPose(poseKey);
+      if (isMountedRef.current) setPhotos(items);
+    } catch (err) {
+      console.error("Error loading photos:", err);
+    } finally {
+      if (isMountedRef.current) setLoading(false);
     }
   }, [poseKey]);
+
+  useEffect(() => {
+    if (poseKey) {
+      void loadPhotos();
+    }
+  }, [poseKey, loadPhotos]);
+
+  const handleAddSinglePhotoRef = useRef<(file: File | Blob) => Promise<void>>(async () => {});
 
   // High-Quality Copy-Paste Image Handler (Ctrl+V)
   useEffect(() => {
@@ -137,14 +165,20 @@ export const PoseModal: React.FC<PoseModalProps> = ({
           if (file) {
             e.preventDefault();
             try {
-              await handleAddSinglePhoto(file);
-              setPasteToast("✓ Đã dán ảnh chất lượng cao thành công!");
+              await handleAddSinglePhotoRef.current(file);
+              if (isMountedRef.current) {
+                setPasteToast("✓ Đã dán ảnh chất lượng cao thành công!");
+              }
             } catch (error) {
-              setPasteToast(error instanceof PhotoLimitError
-                ? `Chủ đề đã đạt giới hạn ${MAX_PHOTOS_PER_TOPIC} ảnh. Hãy xóa bớt ảnh trước khi thêm.`
-                : "Không thể lưu ảnh. Hãy kiểm tra dung lượng thiết bị rồi thử lại.");
+              if (isMountedRef.current) {
+                setPasteToast(error instanceof PhotoLimitError
+                  ? `Chủ đề đã đạt giới hạn ${MAX_PHOTOS_PER_TOPIC} ảnh. Hãy xóa bớt ảnh trước khi thêm.`
+                  : "Không thể lưu ảnh. Hãy kiểm tra dung lượng thiết bị rồi thử lại.");
+              }
             }
-            setTimeout(() => setPasteToast(null), 3500);
+            if (isMountedRef.current) {
+              scheduleTimeout(() => setPasteToast(null), 3500);
+            }
           }
         }
       }
@@ -152,19 +186,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
 
     window.addEventListener("paste", handlePaste);
     return () => window.removeEventListener("paste", handlePaste);
-  }, [poseKey, currentUser]);
-
-  const loadPhotos = async () => {
-    try {
-      setLoading(true);
-      const items = await getPhotosForPose(poseKey);
-      setPhotos(items);
-    } catch (err) {
-      console.error("Error loading photos:", err);
-    } finally {
-      setLoading(false);
-    }
-  };
+  }, [poseKey, currentUser, categoryName, isCategoryGallery, reservedImageCount, scheduleTimeout]);
 
   const triggerBackgroundAutoTag = (addedIds: number[], targetPoseKey: string, targetCategoryName: string) => {
     if (!addedIds.length || (typeof navigator !== "undefined" && !navigator.onLine)) return;
@@ -278,24 +300,25 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     onPhotosUpdated();
     triggerBackgroundAutoTag([addedId], poseKey, categoryName);
   };
+  handleAddSinglePhotoRef.current = handleAddSinglePhoto;
 
   const handleUploadFiles = async (files: File[]) => {
     if (!files.length || uploadProgress) return;
     const invalidFiles = files.filter((file) => !file.type.startsWith("image/"));
     if (invalidFiles.length) {
       setPasteToast(`Chỉ nhận file ảnh. File không hợp lệ: ${invalidFiles.map((file) => file.name).join(", ")}`);
-      setTimeout(() => setPasteToast(null), 5000);
+      scheduleTimeout(() => setPasteToast(null), 5000);
       return;
     }
     const oversizedFiles = files.filter((file) => file.size > 10 * 1024 * 1024);
     if (oversizedFiles.length) {
       setPasteToast(`Mỗi ảnh tối đa 10 MB. File vượt giới hạn: ${oversizedFiles.map((file) => file.name).join(", ")}`);
-      setTimeout(() => setPasteToast(null), 5000);
+      scheduleTimeout(() => setPasteToast(null), 5000);
       return;
     }
     if (photos.length + files.length > MAX_PHOTOS_PER_TOPIC) {
       setPasteToast(`Mỗi chủ đề lưu tối đa ${MAX_PHOTOS_PER_TOPIC} ảnh. Hiện có ${photos.length} ảnh, bạn đang thêm ${files.length}; hãy chọn ít ảnh hơn hoặc xóa bớt ảnh.`);
-      setTimeout(() => setPasteToast(null), 5000);
+      scheduleTimeout(() => setPasteToast(null), 5000);
       return;
     }
     const user = getCurrentUser();
@@ -306,21 +329,27 @@ export const PoseModal: React.FC<PoseModalProps> = ({
         uploadedBy: user?.name || "Tài khoản con",
         uploaderRole: isAdmin ? "admin" : "member",
         reservedImageCount: isCategoryGallery ? reservedImageCount : 0,
-        onProgress: (done, total) => setUploadProgress({ done, total }),
+        onProgress: (done, total) => {
+          if (isMountedRef.current) setUploadProgress({ done, total });
+        },
       });
       await loadPhotos();
       onPhotosUpdated();
-      setPasteToast(`✓ Đã thêm ${files.length} ảnh vào chủ đề.`);
-      setTimeout(() => setPasteToast(null), 4000);
+      if (isMountedRef.current) {
+        setPasteToast(`✓ Đã thêm ${files.length} ảnh vào chủ đề.`);
+        scheduleTimeout(() => setPasteToast(null), 4000);
+      }
       triggerBackgroundAutoTag(addedIds, poseKey, categoryName);
     } catch (error) {
       console.error("Bulk photo upload failed:", error);
-      setPasteToast(error instanceof PhotoLimitError
-        ? `Mỗi chủ đề lưu tối đa ${MAX_PHOTOS_PER_TOPIC} ảnh. Chủ đề hiện có ${photos.length} ảnh; hãy chọn ít ảnh hơn hoặc xóa bớt ảnh.`
-        : "Không thể lưu ảnh. Hãy thử chọn ít ảnh hơn hoặc kiểm tra dung lượng thiết bị.");
-      setTimeout(() => setPasteToast(null), 5000);
+      if (isMountedRef.current) {
+        setPasteToast(error instanceof PhotoLimitError
+          ? `Mỗi chủ đề lưu tối đa ${MAX_PHOTOS_PER_TOPIC} ảnh. Chủ đề hiện có ${photos.length} ảnh; hãy chọn ít ảnh hơn hoặc xóa bớt ảnh.`
+          : "Không thể lưu ảnh. Hãy thử chọn ít ảnh hơn hoặc kiểm tra dung lượng thiết bị.");
+        scheduleTimeout(() => setPasteToast(null), 5000);
+      }
     } finally {
-      setUploadProgress(null);
+      if (isMountedRef.current) setUploadProgress(null);
     }
   };
 
@@ -329,8 +358,10 @@ export const PoseModal: React.FC<PoseModalProps> = ({
       await handleUploadFiles(await pickImageFiles("gallery"));
     } catch (error) {
       console.error("Image picker failed:", error);
-      setPasteToast("Không thể mở thư viện ảnh trên thiết bị.");
-      setTimeout(() => setPasteToast(null), 4000);
+      if (isMountedRef.current) {
+        setPasteToast("Không thể mở thư viện ảnh trên thiết bị.");
+        scheduleTimeout(() => setPasteToast(null), 4000);
+      }
     }
   };
 
@@ -374,7 +405,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     const droppedUrl = (uriList || htmlUrl || plain.match(/https?:\/\/[^\s<>"']+/i)?.[0] || "").replace(/&amp;/gi, "&");
     if (!droppedUrl) {
       setPasteToast("Không tìm thấy ảnh hoặc liên kết ảnh trong nội dung đã thả.");
-      setTimeout(() => setPasteToast(null), 4500);
+      scheduleTimeout(() => setPasteToast(null), 4500);
       return;
     }
     void (async () => {
@@ -392,8 +423,10 @@ export const PoseModal: React.FC<PoseModalProps> = ({
         const extension = blob.type.split("/")[1]?.replace("jpeg", "jpg") || "jpg";
         await handleUploadFiles([new File([blob], `dragged-image.${extension}`, { type: blob.type })]);
       } catch (error) {
-        setPasteToast(error instanceof Error ? `Không thể thêm ảnh từ liên kết: ${error.message}` : "Không thể thêm ảnh từ liên kết đã thả.");
-        setTimeout(() => setPasteToast(null), 5500);
+        if (isMountedRef.current) {
+          setPasteToast(error instanceof Error ? `Không thể thêm ảnh từ liên kết: ${error.message}` : "Không thể thêm ảnh từ liên kết đã thả.");
+          scheduleTimeout(() => setPasteToast(null), 5500);
+        }
       }
     })();
   };
@@ -421,8 +454,10 @@ export const PoseModal: React.FC<PoseModalProps> = ({
     for (const photo of selected) {
       await saveImageToDevice(photo.blob, photoFileName(photo));
     }
-    setPasteToast(`Đã gửi ${selected.length} ảnh tới thư mục tải xuống.`);
-    setTimeout(() => setPasteToast(null), 3500);
+    if (isMountedRef.current) {
+      setPasteToast(`Đã gửi ${selected.length} ảnh tới thư mục tải xuống.`);
+      scheduleTimeout(() => setPasteToast(null), 3500);
+    }
   };
 
   const toggleSelectedPhoto = (photoId: number) => {
@@ -443,19 +478,25 @@ export const PoseModal: React.FC<PoseModalProps> = ({
           if (imageType) {
             const blob = await item.getType(imageType);
             await handleAddSinglePhoto(blob);
-            setPasteToast("✓ Đã dán ảnh chất lượng cao từ Clipboard thành công!");
-            setTimeout(() => setPasteToast(null), 3500);
+            if (isMountedRef.current) {
+              setPasteToast("✓ Đã dán ảnh chất lượng cao từ Clipboard thành công!");
+              scheduleTimeout(() => setPasteToast(null), 3500);
+            }
             return;
           }
         }
       }
-      setPasteToast("💡 Nhấn Ctrl + V trên bàn phím (hoặc giữ chạm Dán) để dán ảnh trực tiếp!");
-      setTimeout(() => setPasteToast(null), 4000);
+      if (isMountedRef.current) {
+        setPasteToast("💡 Nhấn Ctrl + V trên bàn phím (hoặc giữ chạm Dán) để dán ảnh trực tiếp!");
+        scheduleTimeout(() => setPasteToast(null), 4000);
+      }
     } catch (error) {
-      setPasteToast(error instanceof PhotoLimitError
-        ? `Chủ đề đã đạt giới hạn ${MAX_PHOTOS_PER_TOPIC} ảnh. Hãy xóa bớt ảnh trước khi thêm.`
-        : "💡 Nhấn phím Ctrl + V trên bàn phím để dán ảnh trực tiếp!");
-      setTimeout(() => setPasteToast(null), 4000);
+      if (isMountedRef.current) {
+        setPasteToast(error instanceof PhotoLimitError
+          ? `Chủ đề đã đạt giới hạn ${MAX_PHOTOS_PER_TOPIC} ảnh. Hãy xóa bớt ảnh trước khi thêm.`
+          : "💡 Nhấn phím Ctrl + V trên bàn phím để dán ảnh trực tiếp!");
+        scheduleTimeout(() => setPasteToast(null), 4000);
+      }
     }
   };
 
@@ -466,8 +507,10 @@ export const PoseModal: React.FC<PoseModalProps> = ({
         await loadPhotos();
         onPhotosUpdated();
       } catch (error) {
-        setPermissionNotice(error instanceof Error ? error.message : "Không thể xóa ảnh. Hãy thử lại.");
-        window.setTimeout(() => setPermissionNotice(null), 4500);
+        if (isMountedRef.current) {
+          setPermissionNotice(error instanceof Error ? error.message : "Không thể xóa ảnh. Hãy thử lại.");
+          scheduleTimeout(() => setPermissionNotice(null), 4500);
+        }
       }
     }
   };
@@ -481,7 +524,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
       setPermissionNotice(
         "Bị từ chối: Tài khoản thành viên không có quyền xóa ảnh trên hệ thống chung."
       );
-      setTimeout(() => setPermissionNotice(null), 4500);
+      scheduleTimeout(() => setPermissionNotice(null), 4500);
       return;
     }
 
@@ -523,7 +566,7 @@ export const PoseModal: React.FC<PoseModalProps> = ({
                   const q = getInspirationSearchQuery(categoryName, categoryName, pose.title);
                   navigator.clipboard.writeText(`${q.pinterestQuery} | ${q.rednoteQuery}`);
                   setCopiedQuery(true);
-                  setTimeout(() => setCopiedQuery(false), 2000);
+                  scheduleTimeout(() => setCopiedQuery(false), 2000);
                 }}
                 className="text-[10px] font-bold text-rose-700 dark:text-rose-400 bg-rose-100 dark:bg-rose-950/60 px-2 py-0.5 rounded-md flex items-center gap-1 hover:bg-rose-200"
               >

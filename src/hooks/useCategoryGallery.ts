@@ -37,6 +37,22 @@ export function useCategoryGallery({
 
   const onRefreshPhotoCountsRef = useRef(onRefreshPhotoCounts);
   onRefreshPhotoCountsRef.current = onRefreshPhotoCounts;
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const categoryImagesKey = useMemo(
+    () =>
+      categoryImages
+        ?.map((image) => `${image.id}:${image.photoId ?? ""}`)
+        .join("|") ?? "",
+    [categoryImages],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -45,12 +61,12 @@ export function useCategoryGallery({
       return;
     }
     void getPhotosForPose(galleryKey).then((photos) => {
-      if (!cancelled) setFlatGalleryPhotos(photos);
+      if (!cancelled && isMountedRef.current) setFlatGalleryPhotos(photos);
     });
     return () => {
       cancelled = true;
     };
-  }, [galleryKey, isCategoryDetailOpen, categoryImages]);
+  }, [galleryKey, isCategoryDetailOpen, categoryImagesKey]);
 
   useEffect(() => {
     if (!galleryKey || !isCategoryDetailOpen) return;
@@ -58,7 +74,7 @@ export function useCategoryGallery({
     const refresh = () => {
       if (!isCategoryDetailOpen || cancelled) return;
       void getPhotosForPose(galleryKey).then((photos) => {
-        if (cancelled) return;
+        if (cancelled || !isMountedRef.current) return;
         setFlatGalleryPhotos(photos);
       });
     };
@@ -80,7 +96,9 @@ export function useCategoryGallery({
 
   const refreshCategoryGalleryPhotos = useCallback(async () => {
     await onRefreshPhotoCountsRef.current();
-    if (galleryKey) setFlatGalleryPhotos(await getPhotosForPose(galleryKey));
+    if (!galleryKey) return;
+    const photos = await getPhotosForPose(galleryKey);
+    if (isMountedRef.current) setFlatGalleryPhotos(photos);
   }, [galleryKey]);
 
   const galleryPhotoUrls = useMemo<GalleryPhotoUrlEntry[]>(
@@ -132,14 +150,18 @@ export function useCategoryGallery({
     try {
       const { downloadCategoryForOffline } = await import("../utils/cloudSync");
       await downloadCategoryForOffline(galleryKey, currentCategoryCloudPhotoIds, (done, total) => {
-        setOfflineDownloadProgress({ done, total });
+        if (isMountedRef.current) setOfflineDownloadProgress({ done, total });
       });
       await refreshCategoryGalleryPhotos();
     } catch (error) {
-      window.alert(error instanceof Error ? error.message : "Không thể tải danh mục về thiết bị.");
+      if (isMountedRef.current) {
+        window.alert(error instanceof Error ? error.message : "Không thể tải danh mục về thiết bị.");
+      }
     } finally {
-      setIsDownloadingCategoryOffline(false);
-      setOfflineDownloadProgress(null);
+      if (isMountedRef.current) {
+        setIsDownloadingCategoryOffline(false);
+        setOfflineDownloadProgress(null);
+      }
     }
   }, [
     galleryKey,

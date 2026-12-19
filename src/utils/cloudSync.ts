@@ -47,6 +47,41 @@ export interface CloudSyncResponse {
   updatedAt: number;
 }
 
+const CLOUD_FETCH_TIMEOUT_MS = 25_000;
+const inFlightCloudIds = new Set<string>();
+
+export async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = CLOUD_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const parentSignal = init.signal;
+  let onParentAbort: (() => void) | undefined;
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      onParentAbort = () => controller.abort(parentSignal.reason);
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+    if (parentSignal && onParentAbort) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
 /**
  * Converts a Blob to a Base64 data URL
  */
@@ -82,7 +117,7 @@ export async function uploadPhotoToCloud(
     const normalizedTags = normalizePoseTags(tags);
     const normalizedCuePrompt = normalizeCuePrompt(cuePrompt);
 
-    const upload = (token: string) => fetch(serverUrl("/api/cloud/upload-photo"), {
+    const upload = (token: string) => fetchWithTimeout(serverUrl("/api/cloud/upload-photo"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
@@ -190,7 +225,7 @@ export async function updateCloudPhotoMetadata(
     if (patch.note !== undefined) payload.note = patch.note;
 
     const send = (token: string) =>
-      fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}/metadata`), {
+      fetchWithTimeout(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}/metadata`), {
         method: "PATCH",
         headers: {
           "Content-Type": "application/json",
@@ -219,7 +254,7 @@ export async function updateCloudPhotoMetadata(
 export async function deletePhotoFromCloud(cloudId: string): Promise<boolean> {
   try {
     const token = getAdminToken();
-    const res = await fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}`), {
+    const res = await fetchWithTimeout(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}`), {
       method: "DELETE",
       headers: {
         "Content-Type": "application/json",
@@ -244,7 +279,7 @@ export async function addCustomPoseToCloud(section: string, categoryId: string, 
   try {
     const user = getCurrentUser();
     if (!user?.token) return false;
-    const res = await fetch(serverUrl("/api/cloud/add-pose"), {
+    const res = await fetchWithTimeout(serverUrl("/api/cloud/add-pose"), {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${user.token}` },
       body: JSON.stringify({ section, categoryId, pose }),
@@ -284,7 +319,7 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
 
   try {
     // Read topic tombstones before uploading so pending photos from a deleted topic cannot be recreated.
-    const res = await fetch(serverUrl("/api/cloud/sync"));
+    const res = await fetchWithTimeout(serverUrl("/api/cloud/sync"));
     if (!res.ok) {
       return { connected: false, downloaded: 0, uploaded, totalCloudPhotos: 0 };
     }
@@ -387,12 +422,14 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
       const downloadWorker = async () => {
         while (nextPhotoIndex < pendingPhotos.length) {
           const cp = pendingPhotos[nextPhotoIndex++];
+          if (inFlightCloudIds.has(cp.id)) continue;
+          inFlightCloudIds.add(cp.id);
           try {
-            const contentRes = await fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cp.id)}/content`));
+            const contentRes = await fetchWithTimeout(serverUrl(`/api/cloud/photo/${encodeURIComponent(cp.id)}/content`));
             if (!contentRes.ok) throw new Error(`Cloud photo content request failed (${contentRes.status})`);
             const contentData = await contentRes.json() as { photo?: { dataUrl?: string; tags?: string[]; cuePrompt?: string } };
             if (!contentData.photo?.dataUrl) throw new Error("Cloud photo response did not include image data");
-            const photoRes = await fetch(contentData.photo.dataUrl);
+            const photoRes = await fetchWithTimeout(contentData.photo.dataUrl);
             const blob = await photoRes.blob();
             const thumbBlob = await createThumbnailBlob(blob);
             const normalizedTags = normalizePoseTags(contentData.photo.tags ?? cp.tags);
@@ -405,27 +442,43 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
               existingLocal.imageVersion = cp.imageVersion;
               downloaded++;
             } else {
-              await new Promise<void>((resolve, reject) => {
+              const inserted = await new Promise<boolean>((resolve, reject) => {
                 const tx = db.transaction("photos", "readwrite");
                 const store = tx.objectStore("photos");
-                const req = store.add({
-                  poseKey: cp.poseKey,
-                  blob,
-                  thumbBlob,
-                  note: cp.note || "",
-                  ...(normalizedTags.length ? { tags: normalizedTags } : {}),
-                  ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
-                  createdAt: cp.createdAt || Date.now(),
-                  cloudId: cp.id,
-                  imageVersion: cp.imageVersion,
-                  syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
-                    ? crypto.randomUUID()
-                    : `cloud-${cp.id}`,
-                });
-                req.onsuccess = () => resolve();
-                req.onerror = () => reject(req.error);
+                const checkReq = store.index("poseKey").getAll(cp.poseKey);
+                let didInsert = false;
+                checkReq.onsuccess = () => {
+                  const existingInDb = (checkReq.result as Array<{ cloudId?: string }> | undefined)
+                    ?.some((item) => item.cloudId === cp.id);
+                  if (existingInDb) {
+                    didInsert = false;
+                    return;
+                  }
+                  const req = store.add({
+                    poseKey: cp.poseKey,
+                    blob,
+                    thumbBlob,
+                    note: cp.note || "",
+                    ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+                    ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
+                    createdAt: cp.createdAt || Date.now(),
+                    cloudId: cp.id,
+                    imageVersion: cp.imageVersion,
+                    syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
+                      ? crypto.randomUUID()
+                      : `cloud-${cp.id}`,
+                  });
+                  req.onsuccess = () => { didInsert = true; };
+                  req.onerror = () => reject(req.error);
+                };
+                checkReq.onerror = () => reject(checkReq.error);
+                tx.oncomplete = () => resolve(didInsert);
+                tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+                tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
               });
-              downloaded++;
+              if (inserted) {
+                downloaded++;
+              }
               localByCloudId.set(cp.id, {
                 id: -1,
                 poseKey: cp.poseKey,
@@ -441,6 +494,8 @@ async function performCloudSyncInternal(): Promise<CloudSyncResult> {
             }
           } catch (e) {
             console.warn("Failed caching cloud photo to indexeddb", e);
+          } finally {
+            inFlightCloudIds.delete(cp.id);
           }
         }
       };
@@ -525,8 +580,14 @@ async function downloadCategoryForOfflineInternal(
   const worker = async () => {
     while (nextIndex < idsToDownload.length) {
       const cloudId = idsToDownload[nextIndex++];
+      if (inFlightCloudIds.has(cloudId)) {
+        processed += 1;
+        onProgress?.(processed, total);
+        continue;
+      }
+      inFlightCloudIds.add(cloudId);
       try {
-        const contentRes = await fetch(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}/content`));
+        const contentRes = await fetchWithTimeout(serverUrl(`/api/cloud/photo/${encodeURIComponent(cloudId)}/content`));
         if (!contentRes.ok) throw new Error(`Cloud photo content request failed (${contentRes.status})`);
         const contentData = await contentRes.json() as {
           photo?: {
@@ -541,7 +602,7 @@ async function downloadCategoryForOfflineInternal(
           };
         };
         if (!contentData.photo?.dataUrl) throw new Error("Cloud photo response did not include image data");
-        const photoRes = await fetch(contentData.photo.dataUrl);
+        const photoRes = await fetchWithTimeout(contentData.photo.dataUrl);
         const blob = await photoRes.blob();
         const thumbBlob = await createThumbnailBlob(blob);
         const normalizedTags = normalizePoseTags(contentData.photo.tags);
@@ -556,34 +617,51 @@ async function downloadCategoryForOfflineInternal(
             downloaded += 1;
           }
         } else {
-          await new Promise<void>((resolve, reject) => {
+          const inserted = await new Promise<boolean>((resolve, reject) => {
             const tx = db.transaction("photos", "readwrite");
             const store = tx.objectStore("photos");
-            const req = store.add({
-              poseKey,
-              blob,
-              thumbBlob,
-              note: contentData.photo?.note || "",
-              ...(normalizedTags.length ? { tags: normalizedTags } : {}),
-              ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
-              createdAt: contentData.photo?.createdAt || Date.now(),
-              uploadedBy: contentData.photo?.uploadedBy,
-              uploaderRole: contentData.photo?.uploaderRole,
-              cloudId,
-              imageVersion: contentData.photo?.imageVersion,
-              syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
-                ? crypto.randomUUID()
-                : `cloud-${cloudId}`,
-            });
-            req.onsuccess = () => resolve();
-            req.onerror = () => reject(req.error);
+            const checkReq = store.index("poseKey").getAll(poseKey);
+            let didInsert = false;
+            checkReq.onsuccess = () => {
+              const existingInDb = (checkReq.result as Array<{ cloudId?: string }> | undefined)
+                ?.some((item) => item.cloudId === cloudId);
+              if (existingInDb) {
+                didInsert = false;
+                return;
+              }
+              const req = store.add({
+                poseKey,
+                blob,
+                thumbBlob,
+                note: contentData.photo?.note || "",
+                ...(normalizedTags.length ? { tags: normalizedTags } : {}),
+                ...(normalizedCuePrompt ? { cuePrompt: normalizedCuePrompt } : {}),
+                createdAt: contentData.photo?.createdAt || Date.now(),
+                uploadedBy: contentData.photo?.uploadedBy,
+                uploaderRole: contentData.photo?.uploaderRole,
+                cloudId,
+                imageVersion: contentData.photo?.imageVersion,
+                syncId: typeof crypto !== "undefined" && "randomUUID" in crypto
+                  ? crypto.randomUUID()
+                  : `cloud-${cloudId}`,
+              });
+              req.onsuccess = () => { didInsert = true; };
+              req.onerror = () => reject(req.error);
+            };
+            checkReq.onerror = () => reject(checkReq.error);
+            tx.oncomplete = () => resolve(didInsert);
+            tx.onerror = () => reject(tx.error || new Error("IndexedDB transaction failed"));
+            tx.onabort = () => reject(tx.error || new Error("IndexedDB transaction aborted"));
           });
-          downloaded += 1;
+          if (inserted) {
+            downloaded += 1;
+          }
         }
       } catch (error) {
         failed += 1;
         console.warn(`[Offline Download] Failed to cache photo ${cloudId}:`, error);
       } finally {
+        inFlightCloudIds.delete(cloudId);
         processed += 1;
         onProgress?.(processed, total);
       }
@@ -603,7 +681,7 @@ export async function getCloudStatus(): Promise<{
   updatedAt?: number;
 }> {
   try {
-    const res = await fetch(serverUrl("/api/cloud/status"), { cache: "no-store" });
+    const res = await fetchWithTimeout(serverUrl("/api/cloud/status"), { cache: "no-store" });
     if (res.ok) {
       const json = await res.json();
       return {

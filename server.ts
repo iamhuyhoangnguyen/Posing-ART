@@ -963,7 +963,7 @@ function saveStore(): Promise<void> {
     cloudStore.updatedAt = Date.now();
     const snapshot = structuredClone(cloudStore);
     await persistMongoStore(snapshot, lastPersistedStore);
-    lastPersistedStore = structuredClone(snapshot);
+    lastPersistedStore = snapshot;
   });
   saveQueue = saveOperation.catch((err) => {
     console.error("[MongoDB] Failed to persist cloud data:", err);
@@ -993,7 +993,7 @@ async function withStoreMutation<T>(
       await persistMongoStore(snapshot, lastPersistedStore, {
         allowEmptyCollections: options?.allowEmptyCollections,
       });
-      lastPersistedStore = structuredClone(snapshot);
+      lastPersistedStore = snapshot;
     }
     return result;
   } catch (error) {
@@ -1764,6 +1764,46 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
     let insertedPhotoId: string | null = null;
     let uploadedR2Key: string | null = null;
     try {
+      // Fast pre-check before uploading to R2 to avoid unnecessary R2 uploads on obvious duplicates/limit hits.
+      const preExistingPhoto = typeof localPhotoId === "string"
+        ? cloudStore.photos.find((photo) => photo.ownerUserId === user.id && photo.localPhotoId === localPhotoId)
+        : undefined;
+      if (preExistingPhoto && preExistingPhoto.status === "approved") {
+        return res.json({ success: true, photo: preExistingPhoto, duplicate: true });
+      }
+      if (!preExistingPhoto && storagePoseKey.startsWith("category-gallery:v3:")) {
+        const galleryImages = cloudStore.customCategories.find((item) => item?.kind === "categoryGallery" && item.galleryKey === storagePoseKey)?.images;
+        const reservedImageCount = Array.isArray(galleryImages) ? galleryImages.filter((image: any) => !image.photoId).length : 0;
+        const uploadedImageCount = cloudStore.photos.filter((photo) => photo.poseKey === storagePoseKey).length;
+        if (reservedImageCount + uploadedImageCount >= 100) {
+          return res.status(409).json({ error: "Danh mục đã đạt giới hạn 100 ảnh. Hãy xóa bớt ảnh trước khi thêm." });
+        }
+      }
+
+      // Upload to R2 OUTSIDE withStoreMutation so slow R2 network I/O never blocks the server-wide saveQueue.
+      const photoId = `cloud_photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
+      let r2Key: string | undefined;
+      let r2Url: string | undefined;
+      let storageProvider: "mongodb" | "r2" = "mongodb";
+
+      if (!preExistingPhoto && isR2Enabled()) {
+        const parsedDataUrl = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/i.exec(dataUrl);
+        if (parsedDataUrl) {
+          try {
+            const mime = parsedDataUrl[1].toLowerCase();
+            const buffer = Buffer.from(parsedDataUrl[2], "base64");
+            const targetKey = buildR2ObjectKey(photoId, mime);
+            const uploaded = await uploadBufferToR2(targetKey, buffer, mime);
+            r2Key = uploaded.key;
+            r2Url = uploaded.publicUrl;
+            storageProvider = "r2";
+            uploadedR2Key = uploaded.key;
+          } catch (r2Error) {
+            console.warn("[R2 Upload] Failed, falling back safely to MongoDB Base64:", r2Error);
+          }
+        }
+      }
+
       const outcome = await withStoreMutation(async () => {
         const existingPhoto = typeof localPhotoId === "string"
           ? cloudStore.photos.find((photo) => photo.ownerUserId === user.id && photo.localPhotoId === localPhotoId)
@@ -1785,30 +1825,8 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
           }
         }
 
-        const photoId = `cloud_photo_${Date.now()}_${Math.random().toString(36).substring(2, 8)}`;
         const normalizedTags = normalizePoseTags(tags);
         const normalizedCuePrompt = normalizeCuePrompt(cuePrompt);
-        let r2Key: string | undefined;
-        let r2Url: string | undefined;
-        let storageProvider: "mongodb" | "r2" = "mongodb";
-
-        if (isR2Enabled()) {
-          const parsedDataUrl = /^data:(image\/(?:jpeg|png|webp|gif));base64,(.+)$/i.exec(dataUrl);
-          if (parsedDataUrl) {
-            try {
-              const mime = parsedDataUrl[1].toLowerCase();
-              const buffer = Buffer.from(parsedDataUrl[2], "base64");
-              const targetKey = buildR2ObjectKey(photoId, mime);
-              const uploaded = await uploadBufferToR2(targetKey, buffer, mime);
-              r2Key = uploaded.key;
-              r2Url = uploaded.publicUrl;
-              storageProvider = "r2";
-              uploadedR2Key = uploaded.key;
-            } catch (r2Error) {
-              console.warn("[R2 Upload] Failed, falling back safely to MongoDB Base64:", r2Error);
-            }
-          }
-        }
 
         const newPhoto: CloudPhotoItem = {
           id: photoId,
@@ -1845,6 +1863,11 @@ app.post("/api/cloud/upload-photo", asyncRoute(async (req, res) => {
         }
         return { kind: "created" as const, photo: newPhoto, changed: true };
       }, { shouldPersist: (result) => result.changed });
+
+      if (outcome.kind !== "created" && uploadedR2Key) {
+        void deleteObjectFromR2(uploadedR2Key);
+        uploadedR2Key = null;
+      }
 
       if (outcome.kind === "duplicate") {
         return res.json({ success: true, photo: outcome.photo, duplicate: true });
@@ -3251,6 +3274,63 @@ Chỉ trả về JSON hợp lệ.`;
   }
 });
 
+let httpServer: ReturnType<typeof app.listen> | undefined;
+let isShuttingDown = false;
+
+async function shutdownGracefully(reason: string, exitCode = 0): Promise<void> {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.info(`[Server] Initiating graceful shutdown (${reason})...`);
+
+  const forceExitTimer = setTimeout(() => {
+    console.error("[Server] Graceful shutdown timed out after 10000ms; forcing exit.");
+    process.exit(exitCode || 1);
+  }, 10_000);
+  forceExitTimer.unref?.();
+
+  try {
+    if (httpServer) {
+      await new Promise<void>((resolve) => {
+        httpServer!.close((err) => {
+          if (err) {
+            console.error("[Server] Error closing HTTP server:", err);
+          }
+          resolve();
+        });
+        httpServer!.closeIdleConnections?.();
+      });
+    }
+    await saveQueue.catch(() => {});
+    if (mongoClient) {
+      await mongoClient.close();
+      console.info("[MongoDB] Connection closed.");
+    }
+  } catch (err) {
+    console.error("[Server] Error during graceful shutdown:", err);
+    exitCode = exitCode || 1;
+  } finally {
+    clearTimeout(forceExitTimer);
+    process.exit(exitCode);
+  }
+}
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process] Unhandled Rejection:", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[Process] Uncaught Exception (fatal):", err);
+  void shutdownGracefully("uncaughtException", 1);
+});
+
+process.on("SIGTERM", () => {
+  void shutdownGracefully("SIGTERM", 0);
+});
+
+process.on("SIGINT", () => {
+  void shutdownGracefully("SIGINT", 0);
+});
+
 // Configure Vite in dev mode or static files in production
 async function startServer() {
   cloudStore = await initializeMongoStore();
@@ -3272,7 +3352,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server listening on port ${PORT}`);
   });
 }

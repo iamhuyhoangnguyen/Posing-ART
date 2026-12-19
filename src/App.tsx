@@ -73,7 +73,7 @@ import { getOrCreateCategoryShareToken } from "./services/categoryShareService";
 import { SectionCoverActionsMenu } from "./components/SectionCoverActionsMenu";
 import { googleLensSearchUrl } from "./utils/googleLens";
 import { isSeedPhotoUrl, withoutSeedCategoryCover, withoutSeedGalleryPhotos } from "./utils/seedGalleryPhotos";
-import { safeGetLocalStorage, safeSetLocalStorage, STORAGE_QUOTA_WARNING_EVENT } from "./utils/safeStorage";
+import { safeGetLocalStorage, safeRemoveLocalStorage, safeSetLocalStorage, STORAGE_QUOTA_WARNING_EVENT } from "./utils/safeStorage";
 import { matchesVietnameseQuery, normalizeVietnamese } from "./utils/vietnameseSearch";
 import {
   getStableGalleryItemKey,
@@ -184,27 +184,31 @@ function ensureUncategorizedCategory(section: "kyyeu" | "canhan", categories: Ca
   return [...categories.filter((category) => category.id !== UNCATEGORIZED_CATEGORY_ID), fixedCategory];
 }
 
-function readRecentPoseViews(): RecentPoseView[] {
+function safeParseLocalStorageJson<T>(key: string, fallback: T): T {
+  const raw = safeGetLocalStorage(key);
+  if (!raw) return fallback;
   try {
-    const parsed = JSON.parse(localStorage.getItem(RECENT_VIEW_KEY) || "[]");
-    return filterRecentPoseViews(parsed);
+    return JSON.parse(raw) as T;
   } catch {
-    return [];
+    return fallback;
   }
+}
+
+function readRecentPoseViews(): RecentPoseView[] {
+  const parsed = safeParseLocalStorageJson<unknown>(RECENT_VIEW_KEY, []);
+  return filterRecentPoseViews(parsed);
 }
 
 function readLibraryRenames(): LibraryRename[] {
-  try {
-    const values = JSON.parse(localStorage.getItem(LIBRARY_RENAMES_KEY) || "[]");
-    return Array.isArray(values) ? values.filter((item) => item?.kind === "libraryRename" && typeof item.label === "string") : [];
-  } catch {
-    return [];
-  }
+  const values = safeParseLocalStorageJson<unknown>(LIBRARY_RENAMES_KEY, []);
+  return Array.isArray(values) ? values.filter((item) => item?.kind === "libraryRename" && typeof item.label === "string") : [];
 }
 
 function applyCategoryRenames(categories: CategoryItem[], section: "kyyeu" | "canhan", renames: LibraryRename[]): CategoryItem[] {
-  let deletedPoseKeys: string[] = [];
-  try { deletedPoseKeys = JSON.parse(localStorage.getItem("posing_deleted_pose_keys") || "[]"); } catch { /* Ignore malformed local tombstones. */ }
+  const parsedDeletedPoseKeys = safeParseLocalStorageJson<unknown>("posing_deleted_pose_keys", []);
+  const deletedPoseKeys = Array.isArray(parsedDeletedPoseKeys)
+    ? parsedDeletedPoseKeys.filter((item): item is string => typeof item === "string")
+    : [];
   const deleted = new Set(deletedPoseKeys);
   return categories.map((category) => {
     const categoryRename = category.id === UNCATEGORIZED_CATEGORY_ID ? undefined :
@@ -269,12 +273,12 @@ function MainApp() {
 
   // Section Cover Photos (Home Screen Cards)
   const [kyyeuCover, setKyyeuCover] = useState<string>(() => {
-    const saved = localStorage.getItem("cover-section-kyyeu") || "";
+    const saved = safeGetLocalStorage("cover-section-kyyeu") || "";
     return isUsableCoverUrl(saved) ? saved : "";
   });
 
   const [canhanCover, setCanhanCover] = useState<string>(() => {
-    const saved = localStorage.getItem("cover-section-canhan") || "";
+    const saved = safeGetLocalStorage("cover-section-canhan") || "";
     return isUsableCoverUrl(saved) ? saved : "";
   });
   const [isInitialCloudSyncing, setIsInitialCloudSyncing] = useState(true);
@@ -283,7 +287,7 @@ function MainApp() {
   // Category data with localStorage persistence (Filter out male category)
   const [kyyeuData, setKyyeuData] = useState<CategoryItem[]>(() => {
     const renames = readLibraryRenames();
-    const saved = localStorage.getItem("kyyeu-data-v1");
+    const saved = safeGetLocalStorage("kyyeu-data-v1");
     if (saved) {
       try {
         const parsed: CategoryItem[] = JSON.parse(saved);
@@ -301,7 +305,7 @@ function MainApp() {
 
   const [canhanData, setCanhanData] = useState<CategoryItem[]>(() => {
     const renames = readLibraryRenames();
-    const saved = localStorage.getItem("canhan-data-v1");
+    const saved = safeGetLocalStorage("canhan-data-v1");
     if (saved) {
       try {
         return applyCategoryRenames(ensureUncategorizedCategory("canhan", filterDeletedCategories("canhan", JSON.parse(saved))), "canhan", renames);
@@ -332,7 +336,7 @@ function MainApp() {
   const [recentPoseViews, setRecentPoseViews] = useState<RecentPoseView[]>(readRecentPoseViews);
   const [pinnedCategoryKeys, setPinnedCategoryKeys] = useState<string[]>(readPinnedCategories);
   const [recentCategoryMap, setRecentCategoryMap] = useState<Record<string, number>>(readRecentCategories);
-  const [showHomeScrollHint, setShowHomeScrollHint] = useState(() => localStorage.getItem(HOME_SCROLL_HINT_KEY) !== "true");
+  const [showHomeScrollHint, setShowHomeScrollHint] = useState(() => safeGetLocalStorage(HOME_SCROLL_HINT_KEY) !== "true");
   const [filterStatus, setFilterStatus] = useState<FilterStatus>("all");
 
   // Photo counts map from IndexedDB
@@ -574,7 +578,7 @@ function MainApp() {
   // Theme preference has two explicit states. Legacy "system" settings are
   // normalized to the current system appearance by main.tsx on startup.
   const [themePreference, setThemePreference] = useState<"light" | "dark">(() => {
-    const saved = localStorage.getItem("theme");
+    const saved = safeGetLocalStorage("theme");
     return saved === "dark" ? "dark" : "light";
   });
   const darkMode = themePreference === "dark";
@@ -819,9 +823,12 @@ function MainApp() {
       const deleted = getDeletedCategoryKeys();
       setKyyeuData((categories) => ensureUncategorizedCategory("kyyeu", categories.filter((category) => category.id === UNCATEGORIZED_CATEGORY_ID || !deleted.has(`kyyeu:${category.id}`))));
       setCanhanData((categories) => ensureUncategorizedCategory("canhan", categories.filter((category) => category.id === UNCATEGORIZED_CATEGORY_ID || !deleted.has(`canhan:${category.id}`))));
+      const parsedDeletedCategories = safeParseLocalStorageJson<unknown>("posing_deleted_categories", []);
+      const deletedCategoriesList = Array.isArray(parsedDeletedCategories)
+        ? (parsedDeletedCategories as Array<{ poseKeys?: string[] }>)
+        : [];
       const removedPoseKeys = new Set(
-        (JSON.parse(localStorage.getItem("posing_deleted_categories") || "[]") as Array<{ poseKeys?: string[] }>)
-          .flatMap((category) => category.poseKeys || [])
+        deletedCategoriesList.flatMap((category) => Array.isArray(category?.poseKeys) ? category.poseKeys : []),
       );
       const updatedViews = readRecentPoseViews().filter((item) => !removedPoseKeys.has(item.poseKey));
       safeSetLocalStorage(RECENT_VIEW_KEY, JSON.stringify(updatedViews));
@@ -834,7 +841,7 @@ function MainApp() {
       const deleted = new Set(deletedPoseKeys);
       setKyyeuData((categories) => categories.map((category) => ({ ...category, poses: category.poses.filter((pose) => !deleted.has(pose.id)) })));
       setCanhanData((categories) => categories.map((category) => ({ ...category, poses: category.poses.filter((pose) => !deleted.has(pose.id)) })));
-      deletedPoseKeys.forEach((key) => localStorage.removeItem(`done-${key}`));
+      deletedPoseKeys.forEach((key) => safeRemoveLocalStorage(`done-${key}`));
       const updatedViews = readRecentPoseViews().filter((item) => !deleted.has(item.poseKey));
       safeSetLocalStorage(RECENT_VIEW_KEY, JSON.stringify(updatedViews));
       setRecentPoseViews(updatedViews);
@@ -1117,6 +1124,8 @@ function MainApp() {
     isOffline,
     onRefreshPhotoCounts: refreshPhotoCounts,
   });
+  const refreshCategoryGalleryPhotosRef = useRef(refreshCategoryGalleryPhotos);
+  refreshCategoryGalleryPhotosRef.current = refreshCategoryGalleryPhotos;
   const currentCategoryMatchesSearch = useMemo(() => {
     const q = searchQuery.trim();
     if (!q || !currentCategory) return true;
@@ -1211,7 +1220,7 @@ function MainApp() {
     let interval: number | null = null;
     const hasQueuedOfflineRecords = (): boolean => {
       try {
-        const raw = localStorage.getItem("posing_art_offline_sync_queue");
+        const raw = safeGetLocalStorage("posing_art_offline_sync_queue");
         if (!raw) return false;
         const parsed = JSON.parse(raw);
         return Array.isArray(parsed) && parsed.length > 0;
@@ -1244,7 +1253,7 @@ function MainApp() {
         if (shouldRunFullSync) tasks.push(performFullSync());
         if (tasks.length > 0) {
           await Promise.all(tasks);
-          await refreshCategoryGalleryPhotos();
+          await refreshCategoryGalleryPhotosRef.current();
         }
       } catch (error) {
         console.warn("Foreground sync failed:", error);
@@ -1275,7 +1284,7 @@ function MainApp() {
       stopInterval();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [refreshCategoryGalleryPhotos]);
+  }, []);
   const allGalleryViewerItems = useMemo<GalleryViewerItem[]>(() => {
     const seenItems = new Set<string>();
     const items: GalleryViewerItem[] = [];
@@ -2176,7 +2185,7 @@ function MainApp() {
 
   // Actions
   const handleToggleDone = (poseKey: string) => {
-    const isDone = localStorage.getItem(`done-${poseKey}`) === "true";
+    const isDone = safeGetLocalStorage(`done-${poseKey}`) === "true";
     safeSetLocalStorage(`done-${poseKey}`, String(!isDone));
     void syncSavedPose(poseKey, { isCompleted: !isDone }, !isDone);
     setDoneVersion((v) => v + 1);
@@ -2185,14 +2194,18 @@ function MainApp() {
   const handleResetSession = () => {
     const prefix = currentSection === "home" ? "done-" : `done-${currentSection}-`;
     const keysToRemove: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith(prefix)) {
-        keysToRemove.push(key);
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(prefix)) {
+          keysToRemove.push(key);
+        }
       }
+    } catch {
+      // Ignore storage access errors in private mode / restricted WebViews.
     }
     keysToRemove.forEach((k) => {
-      localStorage.removeItem(k);
+      safeRemoveLocalStorage(k);
       const poseKey = k.slice("done-".length);
       void syncSavedPose(poseKey, { isCompleted: false }, false);
     });
@@ -2327,9 +2340,9 @@ function MainApp() {
   const handleDataRestored = (newKyyeu: CategoryItem[], newCanhan: CategoryItem[]) => {
       setKyyeuData(applyCategoryRenames(ensureUncategorizedCategory("kyyeu", newKyyeu), "kyyeu", readLibraryRenames()));
       setCanhanData(applyCategoryRenames(ensureUncategorizedCategory("canhan", newCanhan), "canhan", readLibraryRenames()));
-    const kCover = localStorage.getItem("cover-section-kyyeu");
+    const kCover = safeGetLocalStorage("cover-section-kyyeu");
     if (kCover) setKyyeuCover(kCover);
-    const cCover = localStorage.getItem("cover-section-canhan");
+    const cCover = safeGetLocalStorage("cover-section-canhan");
     if (cCover) setCanhanCover(cCover);
     setShotlistSessions(getShotlistSessions());
     setActiveShotlistSessionId(getActiveSessionId());
@@ -2516,14 +2529,17 @@ function MainApp() {
         setCanhanData((categories) => categories.filter((item) => item.id !== category.id));
         setActiveCanhanCatIdx((index) => Math.max(0, Math.min(index, categoryIndex - 1)));
       }
-      const deleted = JSON.parse(localStorage.getItem("posing_deleted_categories") || "[]") as Array<{ section: string; categoryId: string; poseKeys: string[] }>;
+      const parsedDeleted = safeParseLocalStorageJson<unknown>("posing_deleted_categories", []);
+      const deleted = Array.isArray(parsedDeleted)
+        ? (parsedDeleted as Array<{ section: string; categoryId: string; poseKeys: string[] }>)
+        : [];
       const existingDeletion = deleted.find((item) => item.section === section && item.categoryId === category.id);
-      if (existingDeletion) existingDeletion.poseKeys = [...new Set([...existingDeletion.poseKeys, ...poseKeys])];
+      if (existingDeletion) existingDeletion.poseKeys = [...new Set([...(existingDeletion.poseKeys || []), ...poseKeys])];
       else deleted.push({ section, categoryId: category.id, poseKeys });
       safeSetLocalStorage("posing_deleted_categories", JSON.stringify(deleted));
 
       const keySet = new Set(poseKeys);
-      for (const poseKey of poseKeys) localStorage.removeItem(`done-${poseKey}`);
+      for (const poseKey of poseKeys) safeRemoveLocalStorage(`done-${poseKey}`);
       const updatedViews = readRecentPoseViews().filter((item) => !keySet.has(item.poseKey));
       safeSetLocalStorage(RECENT_VIEW_KEY, JSON.stringify(updatedViews));
       setRecentPoseViews(updatedViews);
